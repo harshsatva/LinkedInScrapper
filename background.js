@@ -2,7 +2,7 @@ let accessToken = null;
 let tokenExpiryTime = null;
 let autoPauseEnabled = true;
 let autoPauseInterval = getRandomInterval(5, 10);
-let autoPauseRestTime = getRandomRestTime(5, 10);
+let autoPauseRestTime = getRandomRestTime(10, 15);
 let recordsScrapedSinceLastAutoPause = 0;
 let autoPauseTimeout = null;
 let isInAutoPause = false;
@@ -150,11 +150,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             return true;
         }
 
-        // FIXED: Clear pause flags and reset state
         pauseRequested = false;
         operationLock = false;
 
-        // Handle auto-pause cancellation if needed
         if (isInAutoPause && autoPauseTimeout) {
             clearTimeout(autoPauseTimeout);
             autoPauseTimeout = null;
@@ -162,7 +160,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             chrome.storage.local.remove(['autoPauseState']).catch(err =>
                 console.warn("⚠️ Could not clear auto-pause state during resume:", err)
             );
-            currentProfileIndex++; // Move to next profile when resuming from auto-pause
+            currentProfileIndex++;
         }
 
         if (currentProfileIndex >= totalProfiles) {
@@ -171,19 +169,36 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             return true;
         }
 
-        isScrapingActive = true;
-        isPaused = false;
-        scrapingState = "scraping";
+        // NEW: Get the current active tab instead of using stale activeTabId
+        chrome.tabs.query({ active: true, currentWindow: true })
+            .then(tabs => {
+                if (tabs.length === 0) {
+                    throw new Error("No active tab found");
+                }
 
-        chrome.runtime.sendMessage({
-            action: "scrapingResumed",
-            currentIndex: currentProfileIndex,
-            total: totalProfiles,
-            recordsSinceLastPush: scrapingResults.length - lastPushIndex
-        }).catch(err => console.warn("Could not send resume update:", err));
+                // Update to current active tab
+                activeTabId = tabs[0].id;
+                console.log("✅ Using current active tab:", activeTabId);
 
-        setTimeout(() => scrapeNextProfile(), 1000);
-        sendResponse({ status: "resumed", currentIndex: currentProfileIndex });
+                isScrapingActive = true;
+                isPaused = false;
+                scrapingState = "scraping";
+
+                chrome.runtime.sendMessage({
+                    action: "scrapingResumed",
+                    currentIndex: currentProfileIndex,
+                    total: totalProfiles,
+                    recordsSinceLastPush: scrapingResults.length - lastPushIndex
+                }).catch(err => console.warn("Could not send resume update:", err));
+
+                setTimeout(() => scrapeNextProfile(), 1000);
+                sendResponse({ status: "resumed", currentIndex: currentProfileIndex });
+            })
+            .catch(error => {
+                console.error("❌ Failed to get active tab:", error);
+                sendResponse({ status: "error", message: "Could not find active tab" });
+            });
+
         return true;
     }
     else if (request.action === "startScraping") {
@@ -202,7 +217,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         isProcessingStartScraping = true;
         operationLock = true;
 
-        // FIXED: Send immediate response before processing
         const processStartScraping = async () => {
             try {
                 profileUrls = request.urls || [];
@@ -213,6 +227,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     return { status: "error", message: "No URLs provided" };
                 }
 
+                // Simply use the provided tab ID from popup
                 activeTabId = request.tabId;
                 if (!activeTabId) {
                     console.error("❌ No tab ID provided");
@@ -221,11 +236,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     return { status: "error", message: "No tab ID provided" };
                 }
 
-                const tab = await chrome.tabs.get(activeTabId);
-                if (!tab) {
+                // Validate the provided tab exists
+                try {
+                    await chrome.tabs.get(activeTabId);
+                    console.log("✅ Using provided tab:", activeTabId);
+                } catch (error) {
+                    console.error("❌ Provided tab is invalid:", error);
                     isProcessingStartScraping = false;
                     operationLock = false;
-                    return { status: "error", message: "Invalid tab ID" };
+                    return { status: "error", message: "Invalid tab ID provided" };
                 }
 
                 const wasResuming = scrapingState === "paused" && currentProfileIndex > 0 && profileUrls.length > 0;
@@ -239,7 +258,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     recordsScrapedSinceLastAutoPause = 0;
                 }
 
-                // Reset all flags properly
                 pauseRequested = false;
                 isScrapingActive = true;
                 isPaused = false;
@@ -252,7 +270,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     return { status: "error", message: "Invalid profile index" };
                 }
 
-                // Start scraping in next tick to allow response to be sent first
                 setTimeout(() => scrapeNextProfile(), 100);
 
                 return {
@@ -270,15 +287,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
         };
 
-        // FIXED: Process asynchronously but send response immediately
         processStartScraping().then(result => {
-            // Response already sent, just log the result
             console.log("✅ Start scraping result:", result);
         }).catch(error => {
             console.error("❌ Start scraping error:", error);
         });
 
-        // Send immediate response
         sendResponse({
             status: "started",
             message: "Scraping request received and processing",
@@ -595,7 +609,6 @@ function isLinkedIn404Page(url) {
 }
 
 function scrapeNextProfile() {
-    // FIXED: Check for pause request before proceeding
     if (!isScrapingActive || isPaused || pauseRequested) {
         console.log("🛑 Scraping stopped - paused or not active");
         return;
@@ -638,7 +651,6 @@ function validateScrapingState() {
 }
 
 function attemptProfileScraping() {
-    // FIXED: Double-check pause state
     if (isPaused || pauseRequested || !isScrapingActive) {
         console.log("🛑 Attempt blocked - paused");
         return;
@@ -867,7 +879,7 @@ async function initiateProfileScraping() {
                     setTimeout(() => reject(new Error('Scrape command timeout')), 10000) // Increased to 10s for safety
                 )
             ]);
-            
+
             // ✅ Just check that we got ANY response
             if (scrapeResponse && scrapeResponse.status === "scraping_started") {
                 console.log("✅ Content script acknowledged scrape command");
@@ -1022,12 +1034,6 @@ async function handleProfileResult(profile, url) {
     if (!url) {
         url = getCurrentProfileUrl() || "Unknown URL";
     }
-
-    const isErrorProfile = profile.Name && (
-        profile.Name.startsWith('ERROR:') ||
-        profile.Name === 'Unknown' ||
-        profile.Name.trim().length === 0
-    );
 
     const is404Error = profile.Name && profile.Name.includes('Profile not found (404)');
     const hasValidData = profile.Name &&
@@ -1416,7 +1422,6 @@ async function finalizeScraping() {
     isPaused = false;
     scrapingState = "completed";
 
-    // FIXED: Clean up all operations when finalizing
     cleanupAllOperations();
 
     const remainingRecords = scrapingResults.length - lastPushIndex;
@@ -1807,7 +1812,6 @@ setInterval(async () => {
     }
 }, 10000);
 
-// Restore state on startup
 chrome.runtime.onStartup.addListener(() => {
     restoreBackgroundState();
     initializeDailyLimit();
@@ -1820,6 +1824,5 @@ chrome.runtime.onInstalled.addListener(() => {
     recoverAutoPauseState(); // ADD THIS LINE
 });
 
-// Initial restoration
 restoreBackgroundState();
 recoverAutoPauseState(); // ADD THIS LINE

@@ -6,15 +6,12 @@ let autoPauseTimeRemaining = 0;
 let maxScrapePerDay;
 let currentDailyScrapeCount;
 
-// FIXED: Add state synchronization variables
 let lastKnownState = null;
 let stateVerificationTimeout = null;
 let isUpdatingState = false;
 
-// NEW: Debounced state persistence
 let statePersistTimeout = null;
 
-// NEW: Persist popup state to storage
 async function persistPopupState() {
     if (statePersistTimeout) {
         clearTimeout(statePersistTimeout);
@@ -37,7 +34,6 @@ async function persistPopupState() {
     }, 500); // Debounce by 500ms
 }
 
-// NEW: Restore popup state from storage
 async function restorePopupState() {
     try {
         const stored = await chrome.storage.local.get(['popupState', 'sheetUrl']);
@@ -149,7 +145,6 @@ async function verifyScrapeState() {
     }
 }
 
-// NEW: Helper function to update results display
 function updateResultsDisplay() {
     const resultsSection = document.getElementById("resultsSection");
     const resultsCounter = document.getElementById("resultsCounter");
@@ -163,7 +158,6 @@ function updateResultsDisplay() {
     }
 }
 
-// FIXED: Debounced state verification
 function scheduleStateVerification(delay = 1000) {
     if (stateVerificationTimeout) {
         clearTimeout(stateVerificationTimeout);
@@ -171,7 +165,6 @@ function scheduleStateVerification(delay = 1000) {
     stateVerificationTimeout = setTimeout(verifyScrapeState, delay);
 }
 
-// FIXED: Improved message listener with better error handling
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     console.log("📨 Received message:", message.action);
 
@@ -384,7 +377,6 @@ function populateDropdowns(headers) {
         });
     });
     
-    // NEW: Restore previously selected column
     chrome.storage.local.get(['selectedPersonalColumn']).then(result => {
         if (result.selectedPersonalColumn) {
             const select = document.getElementById("personalColumn");
@@ -529,7 +521,6 @@ function updateStatusWithAutoPush(message, recordsSinceLastPush = 0, autoPushInt
     updateStatus(message + pushInfo);
 }
 
-// FIXED: Improved button state management with race condition prevention
 function updateButtonStates(state, preserveState = false) {
     if (isUpdatingState) {
         console.log("🔄 State update in progress, queuing button update");
@@ -701,7 +692,6 @@ async function downloadResults() {
     }
 }
 
-// FIXED: Sheet URL change handler with better error handling
 document.getElementById("sheetUrl")?.addEventListener("change", async (e) => {
     const url = e.target.value.trim();
     updateStatus("Loading...");
@@ -749,7 +739,6 @@ document.getElementById("sheetUrl")?.addEventListener("change", async (e) => {
     }
 });
 
-// NEW: Save column selection
 document.getElementById("personalColumn")?.addEventListener("change", async (e) => {
     const selectedColumn = e.target.value;
     if (selectedColumn) {
@@ -814,7 +803,6 @@ async function fetchSheetMetadata(sheetId, gid) {
     }
 }
 
-// FIXED: Enhanced enrich button handler with better state management
 async function handleEnrichButton() {
     const personalColumn = document.getElementById("personalColumn")?.value;
     if (!personalColumn) {
