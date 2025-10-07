@@ -1,36 +1,125 @@
+// OAuth tokens
 let accessToken = null;
 let tokenExpiryTime = null;
+
+// Auto-pause configuration
 let autoPauseEnabled = true;
 let autoPauseInterval = getRandomInterval(5, 10);
 let autoPauseRestTime = getRandomRestTime(10, 15);
 let recordsScrapedSinceLastAutoPause = 0;
 let autoPauseTimeout = null;
 let isInAutoPause = false;
+
+// Scraping state (single source of truth)
+let scrapingState = "idle"; // idle, scraping, paused, auto-paused, completed
 let isScrapingActive = false;
+let isPaused = false;
 let scrapingResults = [];
 let currentProfileIndex = 0;
 let totalProfiles = 0;
 let profileUrls = [];
 let activeTabId = null;
-let isPaused = false;
-let scrapingState = "idle";
+let sessionSheetId = null; // Track which sheet this session is for
+let sessionGid = null;
+
+// Page load tracking
 let pageLoadTimeout = null;
 let pageReadinessTimeout = null;
+let currentTabListener = null;
+
+// Retry logic
 let maxRetries = 2;
 let currentRetryCount = 0;
+
+// Auto-push configuration
 let autoPushInterval = 10;
 let lastPushIndex = 0;
-let isProcessingStartScraping = false;
-let processingProfileIndex = -1;
-let currentTabListener = null;
-let maxScrapePerDay;
-let dailyScrapeCount;
+
+// Daily limits
+let maxScrapePerDay = 100;
+let dailyScrapeCount = 0;
 let lastScrapeDate = new Date().toDateString();
 
-// FIXED: Add operation lock to prevent race conditions
+// Operation lock to prevent race conditions
 let operationLock = false;
-let pauseRequested = false;
 
+// Helper functions
+function getRandomInterval(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function getRandomRestTime(minMinutes, maxMinutes) {
+    const minutes = Math.random() * (maxMinutes - minMinutes) + minMinutes;
+    return Math.floor(minutes * 60 * 1000);
+}
+
+// State persistence
+async function persistState() {
+    try {
+        const state = {
+            scrapingState,
+            isScrapingActive,
+            isPaused,
+            isInAutoPause,
+            currentProfileIndex,
+            totalProfiles,
+            profileUrls,
+            activeTabId,
+            lastPushIndex,
+            scrapingResultsCount: scrapingResults.length,
+            dailyScrapeCount,
+            lastScrapeDate,
+            sessionSheetId,  // Store session sheet ID
+            sessionGid,      // Store session GID
+            timestamp: Date.now()
+        };
+
+        await chrome.storage.local.set({ backgroundState: state });
+        console.log("State persisted");
+    } catch (error) {
+        console.warn("Could not persist state:", error);
+    }
+}
+
+// State restoration
+async function restoreState() {
+    try {
+        const stored = await chrome.storage.local.get(['backgroundState']);
+        
+        if (stored.backgroundState) {
+            const state = stored.backgroundState;
+            const age = Date.now() - (state.timestamp || 0);
+            
+            // Only restore if state is less than 1 hour old
+            if (age < 3600000) {
+                scrapingState = state.scrapingState || "idle";
+                currentProfileIndex = state.currentProfileIndex || 0;
+                totalProfiles = state.totalProfiles || 0;
+                lastPushIndex = state.lastPushIndex || 0;
+                dailyScrapeCount = state.dailyScrapeCount || 0;
+                lastScrapeDate = state.lastScrapeDate || new Date().toDateString();
+                
+                // Only restore arrays if they exist
+                if (state.profileUrls && Array.isArray(state.profileUrls)) {
+                    profileUrls = state.profileUrls;
+                }
+                
+                console.log(`State restored: ${scrapingState}, ${currentProfileIndex}/${totalProfiles}`);
+                
+                // Check if we need to recover from auto-pause
+                if (state.isInAutoPause) {
+                    await recoverAutoPauseState();
+                }
+            } else {
+                console.log("Stored state too old, starting fresh");
+            }
+        }
+    } catch (error) {
+        console.error("Error restoring state:", error);
+    }
+}
+
+// OAuth authentication
 async function authenticate() {
     return new Promise((resolve, reject) => {
         chrome.identity.launchWebAuthFlow(
@@ -58,7 +147,7 @@ async function authenticate() {
 
 function isTokenValid(token, expiryTime) {
     if (!token || !expiryTime) return false;
-    return Date.now() < (expiryTime - 300000);
+    return Date.now() < (expiryTime - 300000); // 5 min buffer
 }
 
 async function getAccessToken() {
@@ -77,488 +166,7 @@ async function getAccessToken() {
     return authenticate();
 }
 
-// FIXED: Improved message handler with operation locking
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    console.log(`📨 Message received: ${request.action}, current state: ${scrapingState}, lock: ${operationLock}`);
-
-    if (request.action === "pageReady") {
-        // FIXED: Ignore pageReady if paused or operation locked
-        if (isPaused || pauseRequested || operationLock) {
-            console.log("📨 Ignoring pageReady - paused or locked");
-            sendResponse({ status: "ignored" });
-            return true;
-        }
-
-        if (pageReadinessTimeout) {
-            clearTimeout(pageReadinessTimeout);
-            pageReadinessTimeout = null;
-        }
-
-        if (isLinkedIn404Page(request.url)) {
-            handlePageLoadError("Profile not found (404)");
-            sendResponse({ status: "404_detected" });
-            return true;
-        }
-
-        if (request.hasContent) {
-            initiateProfileScraping();
-        } else {
-            handlePageLoadError("No LinkedIn content detected");
-        }
-
-        sendResponse({ status: "acknowledged" });
-        return true;
-    }
-    else if (request.action === "pauseScraping") {
-        console.log("⏸️ Pause scraping requested");
-
-        pauseRequested = true;
-        isPaused = true;
-        isScrapingActive = false;
-        scrapingState = "paused";
-
-        cleanupAllOperations();
-
-        chrome.runtime.sendMessage({
-            action: "scrapingStopped",
-            completed: currentProfileIndex,
-            total: totalProfiles,
-            state: "paused",
-            recordsSinceLastPush: scrapingResults.length - lastPushIndex
-        }).catch(err => console.warn("Could not send pause update:", err));
-
-        // Persist state asynchronously then send response
-        persistBackgroundState().then(() => {
-            sendResponse({ status: "paused", completed: currentProfileIndex });
-        }).catch(err => {
-            console.warn("Could not persist state:", err);
-            sendResponse({ status: "paused", completed: currentProfileIndex });
-        });
-
-        return true; // Keep message channel open for async response
-    }
-    else if (request.action === "resumeScraping") {
-        console.log("▶️ Resume scraping requested");
-
-        if (scrapingState !== "paused" && scrapingState !== "auto-paused") {
-            sendResponse({ status: "error", message: "No paused session to resume" });
-            return true;
-        }
-
-        if (currentProfileIndex >= totalProfiles) {
-            sendResponse({ status: "error", message: "All profiles already completed" });
-            return true;
-        }
-
-        pauseRequested = false;
-        operationLock = false;
-
-        if (isInAutoPause && autoPauseTimeout) {
-            clearTimeout(autoPauseTimeout);
-            autoPauseTimeout = null;
-            isInAutoPause = false;
-            chrome.storage.local.remove(['autoPauseState']).catch(err =>
-                console.warn("⚠️ Could not clear auto-pause state during resume:", err)
-            );
-            currentProfileIndex++;
-        }
-
-        if (currentProfileIndex >= totalProfiles) {
-            finalizeScraping();
-            sendResponse({ status: "completed", message: "All profiles completed" });
-            return true;
-        }
-
-        // NEW: Get the current active tab instead of using stale activeTabId
-        chrome.tabs.query({ active: true, currentWindow: true })
-            .then(tabs => {
-                if (tabs.length === 0) {
-                    throw new Error("No active tab found");
-                }
-
-                // Update to current active tab
-                activeTabId = tabs[0].id;
-                console.log("✅ Using current active tab:", activeTabId);
-
-                isScrapingActive = true;
-                isPaused = false;
-                scrapingState = "scraping";
-
-                chrome.runtime.sendMessage({
-                    action: "scrapingResumed",
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles,
-                    recordsSinceLastPush: scrapingResults.length - lastPushIndex
-                }).catch(err => console.warn("Could not send resume update:", err));
-
-                setTimeout(() => scrapeNextProfile(), 1000);
-                sendResponse({ status: "resumed", currentIndex: currentProfileIndex });
-            })
-            .catch(error => {
-                console.error("❌ Failed to get active tab:", error);
-                sendResponse({ status: "error", message: "Could not find active tab" });
-            });
-
-        return true;
-    }
-    else if (request.action === "startScraping") {
-        if (isProcessingStartScraping || operationLock) {
-            console.warn("⚠️ Already processing startScraping or locked");
-            sendResponse({ status: "processing", message: "Already processing start request" });
-            return true;
-        }
-
-        if (isScrapingActive && scrapingState === "scraping" && !isPaused) {
-            console.warn("⚠️ Scraping already in progress");
-            sendResponse({ status: "already_running", message: "Scraping already in progress" });
-            return true;
-        }
-
-        isProcessingStartScraping = true;
-        operationLock = true;
-
-        const processStartScraping = async () => {
-            try {
-                profileUrls = request.urls || [];
-                if (!profileUrls.length) {
-                    console.error("❌ No URLs provided");
-                    isProcessingStartScraping = false;
-                    operationLock = false;
-                    return { status: "error", message: "No URLs provided" };
-                }
-
-                // Simply use the provided tab ID from popup
-                activeTabId = request.tabId;
-                if (!activeTabId) {
-                    console.error("❌ No tab ID provided");
-                    isProcessingStartScraping = false;
-                    operationLock = false;
-                    return { status: "error", message: "No tab ID provided" };
-                }
-
-                // Validate the provided tab exists
-                try {
-                    await chrome.tabs.get(activeTabId);
-                    console.log("✅ Using provided tab:", activeTabId);
-                } catch (error) {
-                    console.error("❌ Provided tab is invalid:", error);
-                    isProcessingStartScraping = false;
-                    operationLock = false;
-                    return { status: "error", message: "Invalid tab ID provided" };
-                }
-
-                const wasResuming = scrapingState === "paused" && currentProfileIndex > 0 && profileUrls.length > 0;
-                const isStartingFresh = !wasResuming;
-
-                if (isStartingFresh) {
-                    scrapingResults = [];
-                    currentProfileIndex = 0;
-                    lastPushIndex = 0;
-                    totalProfiles = profileUrls.length;
-                    recordsScrapedSinceLastAutoPause = 0;
-                }
-
-                pauseRequested = false;
-                isScrapingActive = true;
-                isPaused = false;
-                scrapingState = "scraping";
-                isProcessingStartScraping = false;
-                operationLock = false;
-
-                if (currentProfileIndex >= profileUrls.length) {
-                    console.error("❌ Current index exceeds URL array length");
-                    return { status: "error", message: "Invalid profile index" };
-                }
-
-                setTimeout(() => scrapeNextProfile(), 100);
-
-                return {
-                    status: "started",
-                    resuming: wasResuming,
-                    currentIndex: currentProfileIndex,
-                    totalProfiles: totalProfiles
-                };
-
-            } catch (error) {
-                console.error("❌ Error in startScraping:", error);
-                isProcessingStartScraping = false;
-                operationLock = false;
-                return { status: "error", message: error.message };
-            }
-        };
-
-        processStartScraping().then(result => {
-            console.log("✅ Start scraping result:", result);
-        }).catch(error => {
-            console.error("❌ Start scraping error:", error);
-        });
-
-        sendResponse({
-            status: "started",
-            message: "Scraping request received and processing",
-            totalProfiles: request.urls ? request.urls.length : 0
-        });
-
-        return true;
-    }
-    else if (request.action === "profileScraped") {
-        // FIXED: Ignore profile results if paused
-        if (isPaused || pauseRequested) {
-            console.log("📨 Ignoring profileScraped - paused");
-            sendResponse({ status: "ignored" });
-            return true;
-        }
-
-        handleProfileResult(request.profile, request.url);
-        sendResponse({ status: "received" });
-        return true;
-    }
-    else if (request.action === "cancelAutoPause") {
-        console.log("🚫 Cancel auto-pause requested");
-
-        if (isInAutoPause) {
-            if (autoPauseTimeout) {
-                clearTimeout(autoPauseTimeout);
-                autoPauseTimeout = null;
-            }
-
-            isInAutoPause = false;
-            chrome.storage.local.remove(['autoPauseState']).catch(err =>
-                console.warn("⚠️ Could not clear auto-pause state:", err)
-            );
-
-            if (currentProfileIndex < totalProfiles) {
-                currentProfileIndex++;
-
-                if (currentProfileIndex < totalProfiles) {
-                    isScrapingActive = true;
-                    scrapingState = "scraping";
-
-                    chrome.runtime.sendMessage({
-                        action: "autoPauseEnded",
-                        currentIndex: currentProfileIndex,
-                        total: totalProfiles,
-                        recordsSinceLastPush: scrapingResults.length - lastPushIndex,
-                        naturalResume: false
-                    }).catch(err => console.warn("⚠️ Could not send auto-pause cancellation:", err));
-
-                    setTimeout(() => {
-                        try {
-                            scrapeNextProfile();
-                        } catch (error) {
-                            console.error("❌ Error continuing after cancel:", error);
-                            handlePageLoadError("Error after auto-pause cancellation");
-                        }
-                    }, 1000);
-                } else {
-                    finalizeScraping();
-                }
-            } else {
-                finalizeScraping();
-            }
-
-            sendResponse({ status: "cancelled" });
-        } else {
-            sendResponse({ status: "not_in_auto_pause" });
-        }
-        return true;
-    }
-    else if (request.action === "getScrapeStatus") {
-        if (isInAutoPause && autoPauseTimeout) {
-            chrome.storage.local.get(['autoPauseState']).then(result => {
-                let autoPauseTimeRemaining = 0;
-                if (result.autoPauseState) {
-                    const elapsed = Date.now() - result.autoPauseState.pauseStartTime;
-                    autoPauseTimeRemaining = Math.max(0, Math.floor((result.autoPauseState.restTime - elapsed) / 1000));
-                }
-                sendResponse({
-                    status: scrapingState,
-                    isActive: isScrapingActive,
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles,
-                    isPaused: isPaused,
-                    isInAutoPause: isInAutoPause,
-                    autoPauseTimeRemaining: autoPauseTimeRemaining,
-                    resultsCount: scrapingResults.length  // ADD THIS LINE
-                });
-            }).catch(err => {
-                console.warn("Could not get auto-pause time remaining:", err);
-                sendResponse({
-                    status: scrapingState,
-                    isActive: isScrapingActive,
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles,
-                    isPaused: isPaused,
-                    isInAutoPause: isInAutoPause,
-                    autoPauseTimeRemaining: 0,
-                    resultsCount: scrapingResults.length  // ADD THIS LINE
-                });
-            });
-        } else {
-            sendResponse({
-                status: scrapingState,
-                isActive: isScrapingActive,
-                currentIndex: currentProfileIndex,
-                total: totalProfiles,
-                isPaused: isPaused,
-                isInAutoPause: isInAutoPause,
-                autoPauseTimeRemaining: 0,  // CHANGE FROM autoPauseTimeRemaining TO 0
-                resultsCount: scrapingResults.length
-            });
-        }
-        return true;
-    }
-    else if (request.action === "getScrapingResults") {
-        sendResponse({
-            results: scrapingResults,
-            count: scrapingResults.length,
-            isActive: isScrapingActive,
-            currentIndex: currentProfileIndex,
-            total: totalProfiles,
-            state: scrapingState,
-            recordsSinceLastPush: scrapingResults.length - lastPushIndex,
-            lastPushIndex: lastPushIndex
-        });
-        return true;
-    }
-    else if (request.action === "pushToSheets") {
-        const previousState = scrapingState;
-
-        pushDataToSheets()
-            .then(() => {
-                lastPushIndex = scrapingResults.length;
-                sendResponse({ success: true });
-                chrome.runtime.sendMessage({
-                    action: "pushCompleted",
-                    preservedState: previousState,
-                    resultCount: scrapingResults.length,
-                    recordsSinceLastPush: 0
-                }).catch(err => console.warn("Could not send push completion:", err));
-            })
-            .catch(err => {
-                console.error("❌ Push failed:", err);
-                sendResponse({ success: false, error: err.message });
-            });
-        return true;
-    }
-    else if (request.action === "setAutoPushInterval") {
-        autoPushInterval = request.interval || 10;
-        sendResponse({ status: "success", interval: autoPushInterval });
-        return true;
-    }
-    else if (request.action === "setMaxScrapePerDay") {
-        maxScrapePerDay = request.maxLimit || 100;
-        chrome.storage.local.set({ maxScrapePerDay: maxScrapePerDay })
-            .then(() => {
-                sendResponse({ status: "success", maxLimit: maxScrapePerDay });
-            })
-            .catch(err => {
-                console.error("❌ Failed to save max scrape limit:", err);
-                sendResponse({ status: "error", message: err.message });
-            });
-        return true;  // Keep message channel open for async response
-    }
-    else if (request.action === "getAccessToken") {
-        getAccessToken()
-            .then(token => {
-                sendResponse({ token: token });
-            })
-            .catch(err => {
-                console.error("Failed to get access token:", err);
-                sendResponse({ token: null, error: err.message });
-            });
-        return true;  // Keep message channel open
-    }
-});
-
-// NEW: Persist background state
-async function persistBackgroundState() {
-    try {
-        const stateToSave = {
-            scrapingResults: scrapingResults,
-            currentProfileIndex: currentProfileIndex,
-            totalProfiles: totalProfiles,
-            profileUrls: profileUrls,
-            scrapingState: scrapingState,
-            isScrapingActive: isScrapingActive,
-            isPaused: isPaused,
-            lastPushIndex: lastPushIndex,
-            activeTabId: activeTabId,
-            lastPersistTime: Date.now()
-        };
-
-        await chrome.storage.local.set({ backgroundState: stateToSave });
-        console.log("✅ Background state persisted");
-    } catch (error) {
-        console.warn("⚠️ Could not persist background state:", error);
-    }
-}
-
-// NEW: Restore background state
-async function restoreBackgroundState() {
-    try {
-        const stored = await chrome.storage.local.get(['backgroundState']);
-
-        if (stored.backgroundState) {
-            const state = stored.backgroundState;
-
-            if (state.scrapingResults && Array.isArray(state.scrapingResults)) {
-                scrapingResults = state.scrapingResults;
-                console.log(`✅ Restored ${scrapingResults.length} scraping results`);
-            }
-
-            if (state.currentProfileIndex !== undefined) currentProfileIndex = state.currentProfileIndex;
-            if (state.totalProfiles !== undefined) totalProfiles = state.totalProfiles;
-            if (state.profileUrls && Array.isArray(state.profileUrls)) profileUrls = state.profileUrls;
-            if (state.scrapingState) scrapingState = state.scrapingState;
-            if (state.lastPushIndex !== undefined) lastPushIndex = state.lastPushIndex;
-            if (state.activeTabId) activeTabId = state.activeTabId;
-
-            console.log("✅ Background state restored");
-        }
-    } catch (error) {
-        console.error("❌ Error restoring background state:", error);
-    }
-}
-
-function getRandomInterval(min, max) {
-    return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-function getRandomRestTime(minMinutes, maxMinutes) {
-    const minutes = Math.random() * (maxMinutes - minMinutes) + minMinutes;
-    return Math.floor(minutes * 60 * 1000); // Convert to milliseconds
-}
-
-function cleanupAllOperations() {
-    console.log("🧹 Cleaning up all operations");
-
-    // Clear all timeouts
-    if (pageLoadTimeout) {
-        clearTimeout(pageLoadTimeout);
-        pageLoadTimeout = null;
-    }
-
-    if (pageReadinessTimeout) {
-        clearTimeout(pageReadinessTimeout);
-        pageReadinessTimeout = null;
-    }
-
-    if (autoPauseTimeout) {
-        clearTimeout(autoPauseTimeout);
-        autoPauseTimeout = null;
-    }
-
-    // Remove tab listeners
-    if (currentTabListener) {
-        chrome.tabs.onUpdated.removeListener(currentTabListener);
-        currentTabListener = null;
-    }
-
-    // Reset processing flags
-    processingProfileIndex = -1;
-}
-
+// Initialize daily limits
 async function initializeDailyLimit() {
     const result = await chrome.storage.local.get(['dailyScrapeCount', 'lastScrapeDate', 'maxScrapePerDay']);
     const today = new Date().toDateString();
@@ -575,42 +183,361 @@ async function initializeDailyLimit() {
 
     maxScrapePerDay = result.maxScrapePerDay || 100;
     lastScrapeDate = today;
-
-    console.log(`📊 Daily limit initialized: ${dailyScrapeCount}/${maxScrapePerDay}`);
 }
 
-// Call on startup
-chrome.runtime.onStartup.addListener(initializeDailyLimit);
-chrome.runtime.onInstalled.addListener(initializeDailyLimit);
-initializeDailyLimit();
+// Message handler
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    console.log(`Message received: ${request.action}, state: ${scrapingState}, lock: ${operationLock}`);
 
-function getCurrentProfileUrl() {
-    if (!profileUrls || !Array.isArray(profileUrls) || currentProfileIndex < 0 || currentProfileIndex >= profileUrls.length) {
-        console.error("❌ Invalid URL access:", {
-            profileUrlsExists: !!profileUrls,
-            isArray: Array.isArray(profileUrls),
-            currentProfileIndex: currentProfileIndex,
-            profileUrlsLength: profileUrls?.length
-        });
-        return null;
+    const handleAsync = async () => {
+        try {
+            switch (request.action) {
+                case "pageReady":
+                    console.log(`📍 pageReady received: paused=${isPaused}, operationLock=${operationLock}, state=${scrapingState}`);
+                    
+                    if (isPaused || operationLock || scrapingState !== "scraping") {
+                        console.log(`⏭️ Ignoring pageReady - not actively scraping`);
+                        return { status: "ignored" };
+                    }
+
+                    if (pageReadinessTimeout) {
+                        clearTimeout(pageReadinessTimeout);
+                        pageReadinessTimeout = null;
+                    }
+
+                    if (isLinkedIn404Page(request.url)) {
+                        handlePageLoadError("Profile not found (404)");
+                        return { status: "404_detected" };
+                    }
+
+                    if (request.hasContent) {
+                        initiateProfileScraping();
+                    } else {
+                        handlePageLoadError("No LinkedIn content detected");
+                    }
+
+                    return { status: "acknowledged" };
+
+                case "pauseScraping":
+                    if (scrapingState !== "scraping") {
+                        return { status: "not_scraping" };
+                    }
+
+                    isPaused = true;
+                    isScrapingActive = false;
+                    scrapingState = "paused";
+                    cleanupAllOperations();
+
+                    chrome.runtime.sendMessage({
+                        action: "scrapingStopped",
+                        completed: currentProfileIndex,
+                        total: totalProfiles,
+                        recordsSinceLastPush: scrapingResults.length - lastPushIndex
+                    }).catch(() => {});
+
+                    await persistState();
+                    return { status: "paused", completed: currentProfileIndex };
+
+                case "resumeScraping":
+                    if (scrapingState !== "paused" && scrapingState !== "auto-paused") {
+                        return { status: "error", message: "No paused session to resume" };
+                    }
+
+                    if (currentProfileIndex >= totalProfiles) {
+                        return { status: "completed", message: "All profiles completed" };
+                    }
+
+                    // CRITICAL: Validate sheet hasn't changed
+                    const currentStorage = await chrome.storage.local.get(['sheetId', 'gid']);
+                    if (!sessionSheetId || !sessionGid) {
+                        return { 
+                            status: "error", 
+                            message: "Session data missing. Please start a new scraping session." 
+                        };
+                    }
+
+                    if (currentStorage.sheetId !== sessionSheetId || currentStorage.gid !== sessionGid) {
+                        console.error("Sheet changed during pause:", {
+                            session: `${sessionSheetId}/${sessionGid}`,
+                            current: `${currentStorage.sheetId}/${currentStorage.gid}`
+                        });
+                        
+                        // Clear stale session
+                        scrapingState = "idle";
+                        isScrapingActive = false;
+                        isPaused = false;
+                        profileUrls = [];
+                        currentProfileIndex = 0;
+                        totalProfiles = 0;
+                        sessionSheetId = null;
+                        sessionGid = null;
+                        
+                        await persistState();
+                        
+                        return { 
+                            status: "session_invalid", 
+                            message: "Sheet changed. Please start a new scraping session.",
+                            requiresRefresh: true
+                        };
+                    }
+
+                    // Get fresh active tab
+                    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+                    if (tabs.length === 0) {
+                        return { status: "error", message: "No active tab found" };
+                    }
+
+                    activeTabId = tabs[0].id;
+                    isPaused = false;
+                    operationLock = false;
+                    isScrapingActive = true;
+                    scrapingState = "scraping";
+
+                    if (isInAutoPause && autoPauseTimeout) {
+                        clearTimeout(autoPauseTimeout);
+                        autoPauseTimeout = null;
+                        isInAutoPause = false;
+                        currentProfileIndex++;
+                    }
+
+                    chrome.runtime.sendMessage({
+                        action: "scrapingResumed",
+                        currentIndex: currentProfileIndex,
+                        total: totalProfiles,
+                        recordsSinceLastPush: scrapingResults.length - lastPushIndex
+                    }).catch(() => {});
+
+                    await persistState();
+                    setTimeout(() => scrapeNextProfile(), 1000);
+                    return { status: "resumed", currentIndex: currentProfileIndex };
+
+                case "startScraping":
+                    if (operationLock) {
+                        return { status: "processing", message: "Already processing" };
+                    }
+
+                    if (isScrapingActive && scrapingState === "scraping" && !isPaused) {
+                        return { status: "already_running", message: "Already scraping" };
+                    }
+
+                    operationLock = true;
+
+                    profileUrls = request.urls || [];
+                    if (!profileUrls.length) {
+                        operationLock = false;
+                        return { status: "error", message: "No URLs provided" };
+                    }
+
+                    activeTabId = request.tabId;
+                    if (!activeTabId) {
+                        operationLock = false;
+                        return { status: "error", message: "No tab ID provided" };
+                    }
+
+                    // Validate tab exists
+                    try {
+                        await chrome.tabs.get(activeTabId);
+                    } catch (error) {
+                        operationLock = false;
+                        return { status: "error", message: "Invalid tab ID" };
+                    }
+
+                    // Get current sheet info from storage
+                    const sheetStorage = await chrome.storage.local.get(['sheetId', 'gid']);
+                    sessionSheetId = sheetStorage.sheetId;
+                    sessionGid = sheetStorage.gid;
+
+                    if (!sessionSheetId || !sessionGid) {
+                        operationLock = false;
+                        return { status: "error", message: "Sheet information missing" };
+                    }
+
+                    console.log(`Starting new session for sheet: ${sessionSheetId}/${sessionGid}`);
+
+                    // Reset state for fresh start
+                    if (scrapingState !== "paused") {
+                        scrapingResults = [];
+                        currentProfileIndex = 0;
+                        lastPushIndex = 0;
+                        recordsScrapedSinceLastAutoPause = 0;
+                    }
+
+                    totalProfiles = profileUrls.length;
+                    isPaused = false;
+                    isScrapingActive = true;
+                    scrapingState = "scraping";
+                    operationLock = false;
+
+                    await persistState();
+                    setTimeout(() => scrapeNextProfile(), 100);
+
+                    return {
+                        status: "started",
+                        totalProfiles: totalProfiles,
+                        currentIndex: currentProfileIndex
+                    };
+
+                case "profileScraped":
+                    if (isPaused) {
+                        return { status: "ignored" };
+                    }
+
+                    handleProfileResult(request.profile, request.url);
+                    return { status: "received" };
+
+                case "cancelAutoPause":
+                    if (!isInAutoPause) {
+                        return { status: "not_in_auto_pause" };
+                    }
+
+                    if (autoPauseTimeout) {
+                        clearTimeout(autoPauseTimeout);
+                        autoPauseTimeout = null;
+                    }
+
+                    isInAutoPause = false;
+                    await chrome.storage.local.remove(['autoPauseState']);
+
+                    if (currentProfileIndex < totalProfiles) {
+                        currentProfileIndex++;
+
+                        if (currentProfileIndex < totalProfiles) {
+                            isScrapingActive = true;
+                            scrapingState = "scraping";
+
+                            chrome.runtime.sendMessage({
+                                action: "autoPauseEnded",
+                                currentIndex: currentProfileIndex,
+                                total: totalProfiles,
+                                recordsSinceLastPush: scrapingResults.length - lastPushIndex,
+                                naturalResume: false
+                            }).catch(() => {});
+
+                            await persistState();
+                            setTimeout(() => scrapeNextProfile(), 1000);
+                        } else {
+                            finalizeScraping();
+                        }
+                    } else {
+                        finalizeScraping();
+                    }
+
+                    return { status: "cancelled" };
+
+                case "getScrapeStatus":
+                    let autoPauseTimeRemaining = 0;
+                    if (isInAutoPause) {
+                        const stored = await chrome.storage.local.get(['autoPauseState']);
+                        if (stored.autoPauseState) {
+                            const elapsed = Date.now() - stored.autoPauseState.pauseStartTime;
+                            autoPauseTimeRemaining = Math.max(0, Math.floor((stored.autoPauseState.restTime - elapsed) / 1000));
+                        }
+                    }
+
+                    return {
+                        status: scrapingState,
+                        isActive: isScrapingActive,
+                        currentIndex: currentProfileIndex,
+                        total: totalProfiles,
+                        isPaused: isPaused,
+                        isInAutoPause: isInAutoPause,
+                        autoPauseTimeRemaining: autoPauseTimeRemaining,
+                        resultsCount: scrapingResults.length
+                    };
+
+                case "getScrapingResults":
+                    return {
+                        results: scrapingResults,
+                        count: scrapingResults.length,
+                        isActive: isScrapingActive,
+                        currentIndex: currentProfileIndex,
+                        total: totalProfiles,
+                        state: scrapingState
+                    };
+
+                case "clearResults":
+                    scrapingResults = [];
+                    lastPushIndex = 0;
+                    await persistState();
+                    return { status: "cleared" };
+
+                case "pushToSheets":
+                    const previousState = scrapingState;
+                    try {
+                        await pushDataToSheets();
+                        lastPushIndex = scrapingResults.length;
+                        await persistState();
+                        
+                        chrome.runtime.sendMessage({
+                            action: "pushCompleted",
+                            preservedState: previousState,
+                            resultCount: scrapingResults.length
+                        }).catch(() => {});
+
+                        return { success: true };
+                    } catch (error) {
+                        return { success: false, error: error.message };
+                    }
+
+                case "setAutoPushInterval":
+                    autoPushInterval = request.interval || 10;
+                    return { status: "success", interval: autoPushInterval };
+
+                case "setMaxScrapePerDay":
+                    maxScrapePerDay = request.maxLimit || 100;
+                    await chrome.storage.local.set({ maxScrapePerDay: maxScrapePerDay });
+                    return { status: "success", maxLimit: maxScrapePerDay };
+
+                case "getAccessToken":
+                    try {
+                        const token = await getAccessToken();
+                        return { token: token };
+                    } catch (error) {
+                        return { token: null, error: error.message };
+                    }
+
+                default:
+                    return { status: "unknown_action" };
+            }
+        } catch (error) {
+            console.error(`Error handling ${request.action}:`, error);
+            return { status: "error", message: error.message };
+        }
+    };
+
+    handleAsync().then(sendResponse);
+    return true; // Keep message channel open
+});
+
+function cleanupAllOperations() {
+    if (pageLoadTimeout) {
+        clearTimeout(pageLoadTimeout);
+        pageLoadTimeout = null;
     }
 
-    const url = profileUrls[currentProfileIndex];
-    if (!url || typeof url !== 'string') {
-        console.error("❌ Invalid URL at index:", currentProfileIndex, url);
-        return null;
+    if (pageReadinessTimeout) {
+        clearTimeout(pageReadinessTimeout);
+        pageReadinessTimeout = null;
     }
 
-    return url.trim();
+    if (autoPauseTimeout) {
+        clearTimeout(autoPauseTimeout);
+        autoPauseTimeout = null;
+    }
+
+    if (currentTabListener) {
+        chrome.tabs.onUpdated.removeListener(currentTabListener);
+        currentTabListener = null;
+    }
 }
 
 function isLinkedIn404Page(url) {
-    return url.includes('/404/') || url.includes('linkedin.com/404') || url.endsWith('/404');
+    return url && (url.includes('/404/') || url.includes('linkedin.com/404') || url.endsWith('/404'));
 }
 
 function scrapeNextProfile() {
-    if (!isScrapingActive || isPaused || pauseRequested) {
-        console.log("🛑 Scraping stopped - paused or not active");
+    if (!isScrapingActive || isPaused) {
+        console.log("Scraping stopped");
         return;
     }
 
@@ -623,50 +550,16 @@ function scrapeNextProfile() {
     attemptProfileScraping();
 }
 
-function validateScrapingState() {
-    const issues = [];
-
-    if (!profileUrls || !Array.isArray(profileUrls)) {
-        issues.push("profileUrls is not a valid array");
-    }
-
-    if (currentProfileIndex < 0) {
-        issues.push("currentProfileIndex is negative");
-    }
-
-    if (profileUrls && currentProfileIndex >= profileUrls.length) {
-        issues.push(`currentProfileIndex (${currentProfileIndex}) exceeds array length (${profileUrls.length})`);
-    }
-
-    if (!activeTabId) {
-        issues.push("activeTabId is not set");
-    }
-
-    if (issues.length > 0) {
-        console.error("❌ Scraping state validation failed:", issues);
-        return false;
-    }
-
-    return true;
-}
-
 function attemptProfileScraping() {
-    if (isPaused || pauseRequested || !isScrapingActive) {
-        console.log("🛑 Attempt blocked - paused");
+    if (isPaused || !isScrapingActive) {
         return;
     }
 
     cleanupPageLoadListeners();
 
-    if (!validateScrapingState()) {
-        console.error("❌ Scraping state validation failed, stopping");
-        finalizeScraping();
-        return;
-    }
-
     const url = getCurrentProfileUrl();
     if (!url) {
-        console.error("❌ Cannot get valid URL, moving to next profile");
+        console.error("Cannot get valid URL");
         currentProfileIndex++;
         if (currentProfileIndex < totalProfiles) {
             setTimeout(() => attemptProfileScraping(), 1000);
@@ -677,16 +570,16 @@ function attemptProfileScraping() {
     }
 
     if (!url.includes('linkedin.com') || url.includes('/404')) {
-        console.warn(`⚠️ Invalid LinkedIn URL format: ${url}`);
-        handlePageLoadError("Invalid LinkedIn URL format");
+        console.warn(`Invalid LinkedIn URL: ${url}`);
+        handlePageLoadError("Invalid LinkedIn URL");
         return;
     }
 
-    console.log(`🔄 Attempting to scrape profile ${currentProfileIndex + 1}/${totalProfiles}: ${url.substring(0, 50)}...`);
+    console.log(`Scraping profile ${currentProfileIndex + 1}/${totalProfiles}`);
 
     chrome.tabs.update(activeTabId, { url: url }, (tab) => {
         if (chrome.runtime.lastError) {
-            console.error("❌ Failed to navigate tab:", chrome.runtime.lastError);
+            console.error("Failed to navigate tab:", chrome.runtime.lastError);
             handleNavigationError();
             return;
         }
@@ -694,27 +587,47 @@ function attemptProfileScraping() {
     });
 }
 
-function setupEnhancedPageLoadDetection() {
-    // FIXED: Don't set up listeners if paused
-    if (isPaused || pauseRequested) {
-        console.log("🛑 Skipping page load detection - paused");
-        return;
+function getCurrentProfileUrl() {
+    if (!profileUrls || !Array.isArray(profileUrls) || 
+        currentProfileIndex < 0 || currentProfileIndex >= profileUrls.length) {
+        return null;
     }
+
+    const url = profileUrls[currentProfileIndex];
+    if (!url || typeof url !== 'string') {
+        return null;
+    }
+
+    return url.trim();
+}
+
+function setupEnhancedPageLoadDetection() {
+    if (isPaused) return;
 
     cleanupPageLoadListeners();
 
-    currentTabListener = (tabId, changeInfo, tab) => {
-        // FIXED: Check pause state in listener
-        if (isPaused || pauseRequested) {
-            console.log("🛑 Tab listener ignoring update - paused");
-            return;
-        }
+    let lastCompleteTime = 0;
+    const DEBOUNCE_DELAY = 1000; // Ignore multiple "complete" events within 1 second
 
+    currentTabListener = (tabId, changeInfo, tab) => {
+        if (isPaused) return;
+        
         if (tabId === activeTabId && changeInfo.status === "complete") {
+            const now = Date.now();
+            
+            // Debounce: ignore if we just processed a complete event
+            if (now - lastCompleteTime < DEBOUNCE_DELAY) {
+                console.log("⏭️ Ignoring duplicate 'complete' event (debounced)");
+                return;
+            }
+            
+            lastCompleteTime = now;
+            
             if (pageLoadTimeout) {
                 clearTimeout(pageLoadTimeout);
                 pageLoadTimeout = null;
             }
+            
             setupContentReadinessTimeout(3000);
         }
     };
@@ -722,31 +635,24 @@ function setupEnhancedPageLoadDetection() {
     chrome.tabs.onUpdated.addListener(currentTabListener);
 
     pageLoadTimeout = setTimeout(() => {
-        if (isPaused || pauseRequested) {
-            console.log("🛑 Page load timeout cancelled - paused");
-            return;
-        }
-
-        console.warn("⚠️ Basic page load timeout (6s), checking if content script can work...");
-        setupContentReadinessTimeout(2000);
-    }, 6000);
+        if (isPaused) return;
+        console.warn("⚠️ Page load timeout (8s)"); // Increased from 6s
+        setupContentReadinessTimeout(3000);
+    }, 8000); // Increased timeout
 }
 
 function setupContentReadinessTimeout(timeout = 3000) {
     pageReadinessTimeout = setTimeout(() => {
-        if (isPaused || pauseRequested) {
-            console.log("🛑 Content readiness timeout cancelled - paused");
+        if (isPaused) {
             return;
         }
-
-        console.warn(`⚠️ Content script timeout after ${timeout / 1000}s, trying direct communication...`);
+        console.warn("Content script timeout");
         attemptDirectScraping();
     }, timeout);
 }
 
 function attemptDirectScraping() {
-    if (isPaused || pauseRequested) {
-        console.log("🛑 Direct scraping cancelled - paused");
+    if (isPaused) {
         return;
     }
 
@@ -755,72 +661,62 @@ function attemptDirectScraping() {
         files: ['content.js']
     }).then(() => {
         setTimeout(async () => {
-            if (isPaused || pauseRequested) {
-                console.log("🛑 Content script communication cancelled - paused");
+            if (isPaused) {
                 return;
             }
 
             try {
-                const response = await chrome.tabs.sendMessage(activeTabId, { action: "scrapeProfile" });
-                console.log("✅ Content script responded:", response);
+                await chrome.tabs.sendMessage(activeTabId, { action: "scrapeProfile" });
             } catch (error) {
-                console.error("❌ Content script communication failed:", error);
-                if (!isPaused && !pauseRequested) {
+                console.error("Content script communication failed:", error);
+                if (!isPaused) {
                     handlePageLoadError("Content script not responding");
                 }
             }
         }, 1000);
     }).catch((error) => {
-        if (!isPaused && !pauseRequested) {
-            console.warn("⚠️ Script injection failed:", error);
+        if (!isPaused) {
+            console.warn("Script injection failed:", error);
             handlePageLoadError("Script injection failed");
         }
     });
 }
 
 async function initiateProfileScraping() {
-    if (isPaused || pauseRequested) {
-        console.log("🛑 Profile scraping cancelled - paused");
-        return;
-    }
+    if (isPaused) return;
 
     cleanupPageLoadListeners();
 
-    // Increased delay for LinkedIn SPA to settle
+    // Increased initial delay for LinkedIn to settle
     setTimeout(async () => {
-        if (isPaused || pauseRequested) {
-            console.log("🛑 Scraping initiation cancelled - paused");
-            return;
-        }
+        if (isPaused) return;
 
         try {
-            if (!activeTabId) {
-                throw new Error("No active tab ID available");
-            }
+            if (!activeTabId) throw new Error("No active tab ID");
 
-            // Validate tab exists and is fully loaded
             const tab = await chrome.tabs.get(activeTabId);
-            if (!tab) {
-                throw new Error("Tab no longer exists");
+            if (!tab) throw new Error("Tab no longer exists");
+
+            // Wait for tab to be fully loaded
+            let waitAttempts = 0;
+            while (tab.status !== 'complete' && waitAttempts < 10) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+                waitAttempts++;
             }
 
-            if (tab.status !== 'complete') {
-                console.log("⏳ Tab still loading, waiting...");
-                await new Promise(resolve => setTimeout(resolve, 1500));
-            }
+            // Additional wait for LinkedIn SPA to settle
+            await new Promise(resolve => setTimeout(resolve, 2000));
 
-            // Ping content script with retry logic
+            // Ping with more attempts and longer delays
             let scriptReady = false;
             let pingAttempts = 0;
-            const maxPingAttempts = 3;
+            const maxPingAttempts = 5; // Increased from 3
 
             while (!scriptReady && pingAttempts < maxPingAttempts) {
                 try {
                     const pingResponse = await Promise.race([
                         chrome.tabs.sendMessage(activeTabId, { action: "ping" }),
-                        new Promise((_, reject) =>
-                            setTimeout(() => reject(new Error('Ping timeout')), 2000)
-                        )
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('Ping timeout')), 3000)) // Increased to 3s
                     ]);
 
                     scriptReady = pingResponse && pingResponse.status === "ready";
@@ -830,15 +726,16 @@ async function initiateProfileScraping() {
                     }
                 } catch (pingError) {
                     pingAttempts++;
-                    console.log(`⚠️ Ping attempt ${pingAttempts}/${maxPingAttempts} failed:`, pingError.message);
-
+                    console.log(`⚠️ Ping attempt ${pingAttempts}/${maxPingAttempts} failed`);
+                    
                     if (pingAttempts < maxPingAttempts) {
-                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        // Exponential backoff
+                        await new Promise(resolve => setTimeout(resolve, 1000 * pingAttempts));
                     }
                 }
             }
 
-            // If ping failed, reinject content script
+            // If ping failed, reinject
             if (!scriptReady) {
                 console.log("📌 Content script not responding, reinjecting...");
 
@@ -848,95 +745,73 @@ async function initiateProfileScraping() {
                         files: ['content.js']
                     });
 
-                    console.log("✅ Content script injected");
+                    // Longer wait after injection
+                    await new Promise(resolve => setTimeout(resolve, 3000));
 
-                    // Wait for injection to complete and script to initialize
-                    await new Promise(resolve => setTimeout(resolve, 2000));
-
-                    // Verify injection worked
-                    try {
-                        const verifyPing = await chrome.tabs.sendMessage(activeTabId, { action: "ping" });
-                        if (!verifyPing || verifyPing.status !== "ready") {
-                            throw new Error("Content script still not ready after injection");
-                        }
-                        console.log("✅ Content script verified after injection");
-                    } catch (verifyError) {
-                        throw new Error(`Content script verification failed: ${verifyError.message}`);
+                    const verifyPing = await chrome.tabs.sendMessage(activeTabId, { action: "ping" });
+                    if (!verifyPing || verifyPing.status !== "ready") {
+                        throw new Error("Content script still not ready after injection");
                     }
-
+                    console.log("✅ Content script verified after injection");
                 } catch (injectError) {
-                    console.error("❌ Script injection failed:", injectError);
                     throw new Error(`Failed to inject content script: ${injectError.message}`);
                 }
             }
 
-            // Now send the scrape command with timeout
             console.log("📤 Sending scrapeProfile command...");
 
+            // Increased timeout for actual scraping
             const scrapeResponse = await Promise.race([
                 chrome.tabs.sendMessage(activeTabId, { action: "scrapeProfile" }),
-                new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('Scrape command timeout')), 10000) // Increased to 10s for safety
-                )
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Scrape timeout')), 20000)) // Increased to 20s
             ]);
 
-            // ✅ Just check that we got ANY response
-            if (scrapeResponse && scrapeResponse.status === "scraping_started") {
-                console.log("✅ Content script acknowledged scrape command");
-            } else if (scrapeResponse && scrapeResponse.status === "already_processing") {
-                console.log("⚠️ Content script already processing");
-            } else {
-                console.log("✅ Profile scraping initiated:", scrapeResponse);
-            }
+            console.log("✅ Scrape command acknowledged");
 
         } catch (error) {
-            console.error("❌ Failed to send scrape command:", error);
+            console.error("❌ Failed to initiate scraping:", error);
 
-            if (!isPaused && !pauseRequested) {
+            if (!isPaused) {
                 if (error.message.includes("Could not establish connection") ||
+                    error.message.includes("message channel closed") ||
                     error.message.includes("No tab with id") ||
                     error.message.includes("Tab no longer exists")) {
-                    handlePageLoadError("Tab no longer available");
-                } else if (error.message.includes("The message port closed") ||
-                    error.message.includes("Content script not ready") ||
-                    error.message.includes("Ping timeout")) {
-                    // Special handling for communication failures
+                    
+                    // These errors mean the page reloaded or tab closed
                     if (currentRetryCount < maxRetries) {
-                        console.log(`🔄 Communication failed, will retry profile (${currentRetryCount + 1}/${maxRetries})`);
-                        handlePageLoadError("Content script communication failed");
+                        console.log(`🔄 Page reload detected, will retry (${currentRetryCount + 1}/${maxRetries})`);
+                        handlePageLoadError("Page reloaded during scraping");
                     } else {
-                        console.error("❌ Max retries reached for content script communication");
-                        handlePageLoadError("Content script repeatedly unresponsive");
+                        console.error("❌ Max retries reached - page keeps reloading");
+                        handlePageLoadError("Page repeatedly reloaded");
                     }
+                } else if (currentRetryCount < maxRetries) {
+                    handlePageLoadError("Content script communication failed");
                 } else {
-                    handlePageLoadError(`Scraping failed: ${error.message}`);
+                    handlePageLoadError("Max retries reached");
                 }
             }
         }
-    }, 2000); // Increased from 500ms to 2000ms
+    }, 3000); // Increased from 2000ms to 3000ms
 }
 
 function handlePageLoadError(errorReason) {
-    // FIXED: Don't process errors if paused
-    if (isPaused || pauseRequested) {
-        console.log("🛑 Page load error handling cancelled - paused");
+    if (isPaused) {
         return;
     }
 
-    console.error(`❌ Page load error: ${errorReason}`);
+    console.error(`Page load error: ${errorReason}`);
 
     const url = getCurrentProfileUrl();
-
     if (!url) {
-        console.error("❌ Cannot get current profile URL, stopping scraping");
         finalizeScraping();
         return;
     }
 
-    if (errorReason.includes("Profile not found (404)") || errorReason.includes("404")) {
+    if (errorReason.includes("404")) {
         currentProfileIndex++;
-        processingProfileIndex = -1;
-
+        cleanupPageLoadListeners();
+        
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
             currentIndex: currentProfileIndex,
@@ -946,25 +821,21 @@ function handlePageLoadError(errorReason) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: 'skipped_404'
-        }).catch(err => console.warn("⚠️ Could not send progress update:", err));
+        }).catch(() => {});
 
-        cleanupPageLoadListeners();
         continueToNextProfile();
         return;
     }
 
     if (currentRetryCount < maxRetries) {
         currentRetryCount++;
-        console.log(`🔄 Retrying profile ${currentProfileIndex + 1}, attempt ${currentRetryCount}/${maxRetries}`);
-
+        console.log(`Retrying (${currentRetryCount}/${maxRetries})`);
         cleanupPageLoadListeners();
-        setTimeout(() => {
-            attemptProfileScraping();
-        }, 2000);
+        setTimeout(() => attemptProfileScraping(), 2000);
         return;
     }
 
-    console.error(`❌ Max retries exceeded for profile ${currentProfileIndex + 1}`);
+    console.error("Max retries exceeded");
 
     const errorProfile = {
         "Name": `ERROR: ${errorReason}`,
@@ -974,8 +845,12 @@ function handlePageLoadError(errorReason) {
         "City": "",
         "State": "",
         "Country": "",
+        "Followers": "",
+        "Connections": "",
         "Experience": "",
         "Education": "",
+        "Skills": "",
+        "Interests": "",
         "About": "",
         "Profile Url": url
     };
@@ -984,19 +859,9 @@ function handlePageLoadError(errorReason) {
     handleProfileResult(errorProfile, url);
 }
 
-function continueToNextProfile() {
-
-    if (currentProfileIndex < totalProfiles && isScrapingActive && !isPaused && !pauseRequested) {
-        const delay = Math.random() * 1000 + 1500;
-        setTimeout(scrapeNextProfile, delay);
-    } else {
-        finalizeScraping();
-    }
-}
-
 function handleNavigationError() {
-    console.error("❌ Navigation failed");
-    if (!isPaused && !pauseRequested) {
+    console.error("Navigation failed");
+    if (!isPaused) {
         handlePageLoadError("Navigation failed");
     }
 }
@@ -1019,33 +884,24 @@ function cleanupPageLoadListeners() {
 }
 
 async function handleProfileResult(profile, url) {
-    // FIXED: Ignore results if paused
-    if (isPaused || pauseRequested) {
-        console.log("🛑 Profile result ignored - paused");
+    if (isPaused) {
         return;
     }
-
-    if (processingProfileIndex === currentProfileIndex) {
-        return;
-    }
-
-    processingProfileIndex = currentProfileIndex;
 
     if (!url) {
         url = getCurrentProfileUrl() || "Unknown URL";
     }
 
-    const is404Error = profile.Name && profile.Name.includes('Profile not found (404)');
+    const is404 = profile.Name && profile.Name.includes('404');
     const hasValidData = profile.Name &&
         profile.Name.trim() &&
         !profile.Name.startsWith('ERROR:') &&
         profile.Name !== 'Unknown' &&
         profile.Name.length > 1 &&
-        !is404Error;
+        !is404;
 
-    if (is404Error || isLinkedIn404Page(url)) {
+    if (is404 || isLinkedIn404Page(url)) {
         currentProfileIndex++;
-        processingProfileIndex = -1;
 
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
@@ -1056,7 +912,7 @@ async function handleProfileResult(profile, url) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: 'skipped_404'
-        }).catch(err => console.warn("Could not send progress update:", err));
+        }).catch(() => {});
 
         continueToNextProfile();
         return;
@@ -1065,21 +921,25 @@ async function handleProfileResult(profile, url) {
     if (hasValidData) {
         scrapingResults.push(profile);
         recordsScrapedSinceLastAutoPause++;
-        await persistBackgroundState();
+        console.log(`✅ Added profile to results. Total: ${scrapingResults.length}, URL: ${profile["Profile Url"]}`);
+        await persistState();
+    } else {
+        console.warn(`⚠️ Profile has no valid data, not adding to results. Name: ${profile.Name}`);
     }
 
     const recordsSinceLastPush = scrapingResults.length - lastPushIndex;
 
-    if (autoPauseEnabled && hasValidData && recordsScrapedSinceLastAutoPause >= autoPauseInterval && !isInAutoPause) {
-        console.log(`Triggering auto-pause after ${recordsScrapedSinceLastAutoPause} records`);
+    // Check auto-pause
+    if (autoPauseEnabled && hasValidData && 
+        recordsScrapedSinceLastAutoPause >= autoPauseInterval && 
+        !isInAutoPause) {
+        console.log(`Auto-pause after ${recordsScrapedSinceLastAutoPause} records`);
         recordsScrapedSinceLastAutoPause = 0;
         triggerAutoPause();
         return;
     }
 
     currentProfileIndex++;
-    processingProfileIndex = -1;
-    // After: currentProfileIndex++;
 
     // Check daily limit
     if (hasValidData) {
@@ -1093,53 +953,51 @@ async function handleProfileResult(profile, url) {
         chrome.runtime.sendMessage({
             action: "dailyScrapeCountUpdated",
             count: dailyScrapeCount
-        }).catch(err => console.warn("Could not send daily count update:", err));
+        }).catch(() => {});
 
-        // Stop if limit reached
         if (dailyScrapeCount >= maxScrapePerDay) {
-            console.log(`🛑 Daily limit of ${maxScrapePerDay} reached`);
+            console.log(`Daily limit reached: ${maxScrapePerDay}`);
             chrome.runtime.sendMessage({
                 action: "dailyLimitReached",
                 count: dailyScrapeCount,
                 maxLimit: maxScrapePerDay
-            }).catch(err => console.warn("Could not send limit reached message:", err));
+            }).catch(() => {});
 
             finalizeScraping();
             return;
         }
     }
 
+    // Check auto-push
     if (hasValidData && recordsSinceLastPush >= autoPushInterval) {
         chrome.runtime.sendMessage({
             action: "autoPushStarted",
             currentIndex: currentProfileIndex,
             total: totalProfiles,
             recordCount: scrapingResults.length
-        }).catch(err => console.warn("Could not send auto-push notification:", err));
+        }).catch(() => {});
 
-        pushDataToSheets()
-            .then(() => {
-                lastPushIndex = scrapingResults.length;
-                chrome.runtime.sendMessage({
-                    action: "autoPushCompleted",
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles,
-                    recordCount: scrapingResults.length
-                }).catch(err => console.warn("Could not send auto-push completion:", err));
+        try {
+            await pushDataToSheets();
+            lastPushIndex = scrapingResults.length;
+            
+            chrome.runtime.sendMessage({
+                action: "autoPushCompleted",
+                currentIndex: currentProfileIndex,
+                total: totalProfiles,
+                recordCount: scrapingResults.length
+            }).catch(() => {});
+        } catch (error) {
+            console.error("Auto-push failed:", error);
+            chrome.runtime.sendMessage({
+                action: "autoPushError",
+                error: error.message,
+                currentIndex: currentProfileIndex,
+                total: totalProfiles
+            }).catch(() => {});
+        }
 
-                continueToNextProfile();
-            })
-            .catch(error => {
-                console.error("Auto-push failed:", error);
-                chrome.runtime.sendMessage({
-                    action: "autoPushError",
-                    error: error.message,
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles
-                }).catch(err => console.warn("Could not send auto-push error:", err));
-
-                continueToNextProfile();
-            });
+        continueToNextProfile();
     } else {
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
@@ -1150,78 +1008,76 @@ async function handleProfileResult(profile, url) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: hasValidData ? 'success' : 'failed'
-        }).catch(err => console.warn("Could not send progress update:", err));
+        }).catch(() => {});
 
         continueToNextProfile();
+    }
+}
+
+function continueToNextProfile() {
+    if (currentProfileIndex < totalProfiles && isScrapingActive && !isPaused) {
+        const delay = Math.random() * 1000 + 1500;
+        setTimeout(scrapeNextProfile, delay);
+    } else {
+        finalizeScraping();
     }
 }
 
 async function triggerAutoPause() {
     if (isInAutoPause) return;
 
-    console.log(`Triggering auto-pause at profile ${currentProfileIndex + 1}/${totalProfiles}`);
+    console.log(`Auto-pause at profile ${currentProfileIndex + 1}/${totalProfiles}`);
 
     isInAutoPause = true;
     isScrapingActive = false;
     scrapingState = "auto-paused";
 
-    // Store current rest time before generating new random values
     const currentRestTime = autoPauseRestTime;
 
     try {
         const stateToStore = {
             isInAutoPause: true,
             pauseStartTime: Date.now(),
-            restTime: currentRestTime, // Use current rest time, not the new random one
+            restTime: currentRestTime,
             currentIndex: currentProfileIndex,
             totalProfiles: totalProfiles,
             recordsScrapedSinceLastAutoPause: recordsScrapedSinceLastAutoPause,
             profileUrls: profileUrls,
             activeTabId: activeTabId,
             lastPushIndex: lastPushIndex,
-            scrapingResultsCount: scrapingResults.length,
             autoPushInterval: autoPushInterval
         };
 
-        try {
-            stateToStore.scrapingResults = scrapingResults;
-            await chrome.storage.local.set({ autoPauseState: stateToStore });
-            console.log(`Stored complete auto-pause state with ${scrapingResults.length} results`);
-        } catch (storageError) {
-            console.warn("Storage failed, likely quota exceeded:", storageError);
-            delete stateToStore.scrapingResults;
-            await chrome.storage.local.set({ autoPauseState: stateToStore });
-            console.log(`Stored minimal state, keeping ${scrapingResults.length} results in memory`);
-        }
+        await chrome.storage.local.set({ autoPauseState: stateToStore });
+        console.log("Auto-pause state stored");
     } catch (error) {
         console.error("Failed to store auto-pause state:", error);
     }
 
+    // Generate new random intervals for next auto-pause
     autoPauseInterval = getRandomInterval(5, 10);
     autoPauseRestTime = getRandomRestTime(5, 10);
-    console.log(`Next auto-pause will be after ${autoPauseInterval} profiles with ${Math.floor(autoPauseRestTime / 60000)} minutes rest`);
 
     chrome.runtime.sendMessage({
         action: "autoPauseStarted",
         currentIndex: currentProfileIndex + 1,
         total: totalProfiles,
-        restTime: currentRestTime, // Send the actual rest time being used
+        restTime: currentRestTime,
         recordsProcessed: recordsScrapedSinceLastAutoPause
-    }).catch(err => console.warn("Could not send auto-pause start notification:", err));
+    }).catch(() => {});
 
     autoPauseTimeout = setTimeout(() => {
         resumeFromAutoPause();
-    }, currentRestTime); // Use current rest time, not the new random one
+    }, currentRestTime);
 }
 
 async function resumeFromAutoPause() {
     if (!isInAutoPause) {
-        console.log("Not in auto-pause, ignoring resume call");
         return;
     }
 
     try {
-        console.log(`Auto-pause timer completed, resuming from profile ${currentProfileIndex + 1}/${totalProfiles}`);
+        console.log(`Resuming from auto-pause at profile ${currentProfileIndex + 1}/${totalProfiles}`);
 
         if (autoPauseTimeout) {
             clearTimeout(autoPauseTimeout);
@@ -1229,7 +1085,7 @@ async function resumeFromAutoPause() {
         }
 
         if (!profileUrls || profileUrls.length === 0) {
-            console.error("Cannot resume: missing profile URLs");
+            console.error("No profile URLs to resume");
             finalizeScraping();
             return;
         }
@@ -1237,25 +1093,25 @@ async function resumeFromAutoPause() {
         currentProfileIndex++;
 
         if (currentProfileIndex >= totalProfiles) {
-            console.log("All profiles completed during auto-pause");
             await chrome.storage.local.remove(['autoPauseState']);
             finalizeScraping();
             return;
         }
 
+        // Validate tab still exists
         let tabIsValid = false;
         if (activeTabId) {
             try {
-                const tab = await chrome.tabs.get(activeTabId);
-                tabIsValid = !!tab;
-            } catch (tabError) {
-                console.error("Active tab no longer exists:", tabError);
+                await chrome.tabs.get(activeTabId);
+                tabIsValid = true;
+            } catch (error) {
+                console.error("Tab no longer exists:", error);
                 activeTabId = null;
             }
         }
 
         if (!tabIsValid) {
-            console.error("No valid tab available for resume");
+            console.error("No valid tab for resume");
             await chrome.storage.local.remove(['autoPauseState']);
             finalizeScraping();
             return;
@@ -1263,9 +1119,8 @@ async function resumeFromAutoPause() {
 
         const recordsSinceLastPush = scrapingResults.length - lastPushIndex;
 
+        // Check if auto-push needed before resuming
         if (recordsSinceLastPush >= autoPushInterval) {
-            console.log(`🔄 Auto-resume detected pending auto-push: ${recordsSinceLastPush} records waiting`);
-
             isInAutoPause = false;
             isScrapingActive = false;
             scrapingState = "auto-paused";
@@ -1278,7 +1133,7 @@ async function resumeFromAutoPause() {
                 total: totalProfiles,
                 recordCount: recordsSinceLastPush,
                 isResumeAutoPush: true
-            }).catch(err => console.warn("Could not send resume auto-push notification:", err));
+            }).catch(() => {});
 
             try {
                 await pushDataToSheets();
@@ -1290,7 +1145,7 @@ async function resumeFromAutoPause() {
                     total: totalProfiles,
                     recordCount: scrapingResults.length,
                     isResumeAutoPush: true
-                }).catch(err => console.warn("Could not send resume auto-push completion:", err));
+                }).catch(() => {});
 
                 isScrapingActive = true;
                 scrapingState = "scraping";
@@ -1301,32 +1156,21 @@ async function resumeFromAutoPause() {
                     total: totalProfiles,
                     recordsSinceLastPush: 0,
                     naturalResume: true
-                }).catch(err => console.warn("Could not send auto-pause end notification:", err));
+                }).catch(() => {});
 
-                setTimeout(() => {
-                    try {
-                        if (isScrapingActive && currentProfileIndex < totalProfiles) {
-                            console.log(`Resuming scraping at profile ${currentProfileIndex + 1}/${totalProfiles} after auto-push`);
-                            scrapeNextProfile();
-                        } else {
-                            finalizeScraping();
-                        }
-                    } catch (error) {
-                        console.error("Error resuming after auto-push:", error);
-                        handlePageLoadError("Resume from auto-pause failed");
-                    }
-                }, 2000);
+                await persistState();
+                setTimeout(() => scrapeNextProfile(), 2000);
 
-            } catch (pushError) {
-                console.error("❌ Resume auto-push failed:", pushError);
+            } catch (error) {
+                console.error("Resume auto-push failed:", error);
 
                 chrome.runtime.sendMessage({
                     action: "autoPushError",
-                    error: pushError.message,
+                    error: error.message,
                     currentIndex: currentProfileIndex,
                     total: totalProfiles,
                     isResumeAutoPush: true
-                }).catch(err => console.warn("Could not send resume auto-push error:", err));
+                }).catch(() => {});
 
                 isScrapingActive = true;
                 scrapingState = "scraping";
@@ -1337,52 +1181,29 @@ async function resumeFromAutoPause() {
                     total: totalProfiles,
                     recordsSinceLastPush: recordsSinceLastPush,
                     naturalResume: true
-                }).catch(err => console.warn("Could not send auto-pause end notification:", err));
+                }).catch(() => {});
 
-                setTimeout(() => {
-                    try {
-                        scrapeNextProfile();
-                    } catch (error) {
-                        console.error("Error resuming after push failure:", error);
-                        handlePageLoadError("Resume from auto-pause failed");
-                    }
-                }, 2000);
+                await persistState();
+                setTimeout(() => scrapeNextProfile(), 2000);
             }
-
         } else {
-            console.log(`🔄 Auto-resume with no pending push: ${recordsSinceLastPush} records`);
-
+            // Resume without push
             isInAutoPause = false;
             isScrapingActive = true;
             scrapingState = "scraping";
 
             await chrome.storage.local.remove(['autoPauseState']);
 
-            try {
-                await chrome.runtime.sendMessage({
-                    action: "autoPauseEnded",
-                    currentIndex: currentProfileIndex,
-                    total: totalProfiles,
-                    recordsSinceLastPush: recordsSinceLastPush,
-                    naturalResume: true
-                });
-            } catch (err) {
-                console.warn("Could not send auto-pause end notification:", err);
-            }
+            chrome.runtime.sendMessage({
+                action: "autoPauseEnded",
+                currentIndex: currentProfileIndex,
+                total: totalProfiles,
+                recordsSinceLastPush: recordsSinceLastPush,
+                naturalResume: true
+            }).catch(() => {});
 
-            setTimeout(() => {
-                try {
-                    if (isScrapingActive && currentProfileIndex < totalProfiles) {
-                        console.log(`Resuming scraping at profile ${currentProfileIndex + 1}/${totalProfiles}`);
-                        scrapeNextProfile();
-                    } else {
-                        finalizeScraping();
-                    }
-                } catch (error) {
-                    console.error("Error resuming from auto-pause:", error);
-                    handlePageLoadError("Resume from auto-pause failed");
-                }
-            }, 2000);
+            await persistState();
+            setTimeout(() => scrapeNextProfile(), 2000);
         }
 
     } catch (error) {
@@ -1406,17 +1227,6 @@ async function resumeFromAutoPause() {
     }
 }
 
-function stopScraping() {
-    if (autoPauseTimeout) {
-        clearTimeout(autoPauseTimeout);
-        autoPauseTimeout = null;
-    }
-    isInAutoPause = false;
-    recordsScrapedSinceLastAutoPause = 0;
-    isScrapingActive = false;
-    finalizeScraping();
-}
-
 async function finalizeScraping() {
     isScrapingActive = false;
     isPaused = false;
@@ -1426,6 +1236,7 @@ async function finalizeScraping() {
 
     const remainingRecords = scrapingResults.length - lastPushIndex;
 
+    // Final push if there are remaining records
     if (remainingRecords > 0) {
         chrome.runtime.sendMessage({
             action: "autoPushStarted",
@@ -1433,7 +1244,7 @@ async function finalizeScraping() {
             total: totalProfiles,
             recordCount: remainingRecords,
             isFinalPush: true
-        }).catch(err => console.warn("⚠️ Could not send final auto-push start notification:", err));
+        }).catch(() => {});
 
         try {
             await pushDataToSheets();
@@ -1445,28 +1256,27 @@ async function finalizeScraping() {
                 total: totalProfiles,
                 recordCount: scrapingResults.length,
                 isFinalPush: true
-            }).catch(err => console.warn("⚠️ Could not send final auto-push completion:", err));
+            }).catch(() => {});
 
         } catch (error) {
-            console.error("❌ Final auto-push failed:", error);
+            console.error("Final auto-push failed:", error);
             chrome.runtime.sendMessage({
                 action: "autoPushError",
                 error: error.message,
                 isFinalPush: true,
                 currentIndex: currentProfileIndex,
                 total: totalProfiles
-            }).catch(err => console.warn("Could not send final auto-push error:", err));
+            }).catch(() => {});
         }
     }
 
     chrome.runtime.sendMessage({
         action: "scrapingCompleted",
         total: scrapingResults.length,
-        results: scrapingResults,
-        state: "completed",
-        recordsSinceLastPush: 0
-    }).catch(err => console.warn("Could not send completion message:", err));
-    await persistBackgroundState();
+        results: scrapingResults
+    }).catch(() => {});
+
+    await persistState();
 }
 
 async function pushDataToSheets() {
@@ -1474,7 +1284,7 @@ async function pushDataToSheets() {
         throw new Error("No scraped data to push");
     }
 
-    console.log(`Starting push with ${scrapingResults.length} results`);
+    console.log(`Pushing ${scrapingResults.length} results to sheets`);
 
     try {
         const token = await getAccessToken();
@@ -1487,11 +1297,10 @@ async function pushDataToSheets() {
         );
 
         if (!sheetId || !gid) {
-            throw new Error("Missing sheet ID or GID in storage");
+            throw new Error("Missing sheet ID or GID");
         }
 
-        console.log(`Using sheetId: ${sheetId}, gid: ${gid}`);
-
+        // Get sheet metadata
         const metadataResponse = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties`,
             {
@@ -1519,6 +1328,7 @@ async function pushDataToSheets() {
         const workingSheetName = targetSheet.properties.title;
         console.log(`Working with sheet: ${workingSheetName}`);
 
+        // Get current sheet data
         const sheetRange = `'${workingSheetName}'`;
         const sheetResponse = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(sheetRange)}?majorDimension=ROWS`,
@@ -1539,12 +1349,12 @@ async function pushDataToSheets() {
         const rows = sheetData.values || [];
 
         if (rows.length === 0) {
-            throw new Error("No data found in the sheet");
+            throw new Error("No data found in sheet");
         }
 
         let headerRow = rows[0];
-        console.log(`Current headers: ${headerRow.join(', ')}`);
 
+        // Define required columns
         const requiredColumns = [
             "Person - Designation",
             "Person - Current Position",
@@ -1561,30 +1371,45 @@ async function pushDataToSheets() {
             "Person - About"
         ];
 
+        // Add missing columns
         const missingColumns = requiredColumns.filter(col => !headerRow.includes(col));
 
         if (missingColumns.length > 0) {
-            console.log(`Adding ${missingColumns.length} missing columns: ${missingColumns.join(', ')}`);
-
+            console.log(`Adding ${missingColumns.length} missing columns`);
             headerRow = [...headerRow, ...missingColumns];
 
             const headerRange = `'${workingSheetName}'!A1:${columnToLetter(headerRow.length)}1`;
             await updateSheet(sheetId, headerRange, [headerRow]);
 
-            console.log(`Header updated with new columns`);
-
             await new Promise(resolve => setTimeout(resolve, 1000));
-        } else {
-            console.log(`All required columns already exist`);
         }
 
+        // Find LinkedIn URL column
         const urlIndex = headerRow.indexOf("Person - LinkedIn");
         if (urlIndex === -1) {
-            throw new Error("'Person - LinkedIn' column not found in sheet headers");
+            throw new Error("'Person - LinkedIn' column not found");
         }
 
-        console.log(`LinkedIn URL column at index: ${urlIndex}`);
+        console.log(`📍 LinkedIn URL column index: ${urlIndex}`);
+        console.log(`📊 Sheet has ${rows.length - 1} data rows (excluding header)`);
+        console.log(`📊 Scraped results: ${scrapingResults.length} profiles`);
+        
+        // Sample the first few URLs from sheet for debugging
+        console.log(`📋 Sample sheet URLs:`);
+        for (let i = 1; i <= Math.min(3, rows.length - 1); i++) {
+            if (rows[i][urlIndex]) {
+                console.log(`  Row ${i}: ${rows[i][urlIndex].substring(0, 60)}...`);
+            }
+        }
+        
+        console.log(`📋 Sample scraped URLs:`);
+        for (let i = 0; i < Math.min(3, scrapingResults.length); i++) {
+            if (scrapingResults[i]["Profile Url"]) {
+                console.log(`  Profile ${i + 1}: ${scrapingResults[i]["Profile Url"].substring(0, 60)}...`);
+            }
+        }
 
+        // Field mapping
         const fieldMapping = {
             "Designation": "Person - Designation",
             "Current Position": "Person - Current Position",
@@ -1602,37 +1427,54 @@ async function pushDataToSheets() {
         };
 
         let updatedCount = 0;
-        let processedProfiles = 0;
+        let skippedCount = 0;
+        let noMatchCount = 0;
 
-        console.log(`Processing ${scrapingResults.length} scraped profiles...`);
-
+        // Process each scraped profile
         for (const profile of scrapingResults) {
-            processedProfiles++;
-            console.log(`Processing profile ${processedProfiles}: ${profile["Profile Url"]}`);
-
             if (!profile["Profile Url"]) {
-                console.warn(`Profile ${processedProfiles} has no URL, skipping`);
+                console.warn(`⚠️ Profile missing URL, skipping`);
+                skippedCount++;
                 continue;
             }
 
             const normalizeUrl = (url) => {
                 if (!url) return "";
-                return url.toString().trim()
+                let normalized = url.toString().trim()
                     .replace(/\/$/, "")
-                    .replace(/^https?:\/\//, "")
+                    .replace(/^https?:\/\//, "http://")  // Force http
                     .toLowerCase();
+                
+                // Ensure www. is present
+                if (!normalized.includes('www.')) {
+                    normalized = normalized.replace('http://linkedin.com', 'http://www.linkedin.com');
+                }
+                
+                return normalized;
             };
 
             const profileUrl = normalizeUrl(profile["Profile Url"]);
+            console.log(`🔍 Looking for match: ${profileUrl.substring(0, 50)}...`);
 
             const matchIndex = rows.findIndex((r, i) => {
                 if (i === 0) return false;
                 if (!r[urlIndex]) return false;
-                return normalizeUrl(r[urlIndex]) === profileUrl;
+                
+                const rowUrl = normalizeUrl(r[urlIndex]);
+                const matches = rowUrl === profileUrl;
+                
+                if (matches) {
+                    console.log(`  ✅ Found match at row ${i}: ${rowUrl.substring(0, 50)}...`);
+                }
+                
+                return matches;
             });
 
             if (matchIndex === -1) {
-                console.warn(`No matching row found for URL: ${profile["Profile Url"]}`);
+                console.warn(`❌ No matching row for: ${profile["Profile Url"]}`);
+                console.warn(`   Normalized: ${profileUrl}`);
+                console.warn(`   This profile will NOT be pushed to sheets`);
+                noMatchCount++;
                 continue;
             }
 
@@ -1643,29 +1485,31 @@ async function pushDataToSheets() {
             }
 
             let updatesCount = 0;
-            const updatedFields = [];
 
             headerRow.forEach((header, colIndex) => {
                 if (requiredColumns.includes(header)) {
-                    const scrapedDataKey = Object.keys(fieldMapping).find(key => fieldMapping[key] === header);
+                    const scrapedDataKey = Object.keys(fieldMapping).find(key => 
+                        fieldMapping[key] === header
+                    );
 
                     if (scrapedDataKey && profile[scrapedDataKey]) {
                         const newValue = profile[scrapedDataKey];
                         const currentValue = currentRow[colIndex] || "";
 
-                        if (currentValue !== newValue && newValue.trim() &&
-                            !newValue.startsWith("ERROR:") && newValue !== "Unknown") {
+                        if (currentValue !== newValue && 
+                            newValue.trim() &&
+                            !newValue.startsWith("ERROR:") && 
+                            newValue !== "Unknown") {
                             currentRow[colIndex] = newValue;
                             updatesCount++;
-                            updatedFields.push(header);
                         }
                     }
                 }
             });
 
             if (updatesCount > 0) {
-                console.log(`Updating ${updatesCount} fields for row ${matchIndex}`);
-
+                console.log(`  📝 Updating row ${matchIndex + 1} with ${updatesCount} field changes`);
+                
                 try {
                     const lastCol = columnToLetter(currentRow.length);
                     const updateRange = `'${workingSheetName}'!A${matchIndex + 1}:${lastCol}${matchIndex + 1}`;
@@ -1674,17 +1518,27 @@ async function pushDataToSheets() {
                     updatedCount++;
 
                     await new Promise(resolve => setTimeout(resolve, 500));
-                } catch (updateError) {
-                    console.error(`Failed to update row ${matchIndex + 1}:`, updateError);
-                    throw updateError;
+                } catch (error) {
+                    console.error(`Failed to update row ${matchIndex + 1}:`, error);
+                    throw error;
                 }
+            } else {
+                console.log(`  ⏭️ Skipping row ${matchIndex + 1} - no new data to add (all fields already filled or extracted data empty)`);
             }
         }
 
-        console.log(`Push completed. Updated ${updatedCount} rows out of ${processedProfiles} processed profiles`);
-        await persistBackgroundState();
+        console.log(`Push completed. Updated ${updatedCount} rows`);
+        console.log(`📊 Push summary: ${updatedCount} updated, ${skippedCount} skipped (no URL), ${noMatchCount} no match found`);
+        
+        if (noMatchCount > 0) {
+            console.warn(`⚠️ WARNING: ${noMatchCount} profiles could not be matched to sheet rows!`);
+            console.warn(`⚠️ This usually means the LinkedIn URLs in your sheet don't match the scraped URLs`);
+        }
+        
+        await persistState();
+
     } catch (error) {
-        console.error("Error in push to sheets:", error);
+        console.error("Error in pushDataToSheets:", error);
         throw error;
     }
 }
@@ -1706,7 +1560,6 @@ async function updateSheet(spreadsheetId, range, values) {
 
     if (!response.ok) {
         const errText = await response.text();
-        console.error("❌ Sheet update failed:", response.status, errText);
         throw new Error(`Google Sheets API error: ${response.status} - ${errText}`);
     }
 
@@ -1728,7 +1581,7 @@ async function recoverAutoPauseState() {
         const stored = await chrome.storage.local.get(['autoPauseState']);
 
         if (stored.autoPauseState && stored.autoPauseState.isInAutoPause) {
-            console.log("Recovering interrupted auto-pause state");
+            console.log("Recovering auto-pause state");
 
             const pauseState = stored.autoPauseState;
             const elapsed = Date.now() - pauseState.pauseStartTime;
@@ -1745,10 +1598,8 @@ async function recoverAutoPauseState() {
             if (pauseState.activeTabId) activeTabId = pauseState.activeTabId;
             if (pauseState.lastPushIndex !== undefined) lastPushIndex = pauseState.lastPushIndex;
             if (pauseState.autoPushInterval) autoPushInterval = pauseState.autoPushInterval;
-            if (pauseState.scrapingResults) scrapingResults = pauseState.scrapingResults;
 
             if (currentProfileIndex >= totalProfiles) {
-                console.log("Auto-pause recovery: All profiles completed, finalizing");
                 await chrome.storage.local.remove(['autoPauseState']);
                 finalizeScraping();
                 return;
@@ -1756,9 +1607,7 @@ async function recoverAutoPauseState() {
 
             if (remaining > 1000) {
                 console.log(`Resuming auto-pause timer with ${Math.floor(remaining / 1000)}s remaining`);
-                autoPauseTimeout = setTimeout(() => {
-                    resumeFromAutoPause();
-                }, remaining);
+                autoPauseTimeout = setTimeout(() => resumeFromAutoPause(), remaining);
             } else {
                 console.log("Auto-pause should have ended, resuming immediately");
                 resumeFromAutoPause();
@@ -1770,10 +1619,11 @@ async function recoverAutoPauseState() {
     }
 }
 
+// Heartbeat to detect stuck auto-pause
 setInterval(async () => {
     try {
         if (isInAutoPause && !autoPauseTimeout) {
-            console.error("❌ Auto-pause state inconsistent - missing timeout, attempting recovery");
+            console.error("Auto-pause timeout missing, recovering");
 
             const stored = await chrome.storage.local.get(['autoPauseState']);
             if (stored.autoPauseState) {
@@ -1786,7 +1636,6 @@ setInterval(async () => {
                     resumeFromAutoPause();
                 }
             } else {
-                console.warn("⚠️ No stored auto-pause state found, resuming scraping");
                 isInAutoPause = false;
                 if (currentProfileIndex < totalProfiles && profileUrls.length > 0) {
                     isScrapingActive = true;
@@ -1795,34 +1644,27 @@ setInterval(async () => {
                 }
             }
         }
-        else if (isInAutoPause && autoPauseTimeout) {
-            const stored = await chrome.storage.local.get(['autoPauseState']);
-            if (stored.autoPauseState) {
-                const elapsed = Date.now() - stored.autoPauseState.pauseStartTime;
-                if (elapsed >= stored.autoPauseState.restTime + 10000) {
-                    console.warn("⚠️ Auto-pause timeout stuck, forcing resume");
-                    clearTimeout(autoPauseTimeout);
-                    autoPauseTimeout = null;
-                    resumeFromAutoPause();
-                }
-            }
-        }
     } catch (error) {
-        console.error("❌ Error in heartbeat:", error);
+        console.error("Error in heartbeat:", error);
     }
 }, 10000);
 
-chrome.runtime.onStartup.addListener(() => {
-    restoreBackgroundState();
-    initializeDailyLimit();
-    recoverAutoPauseState(); // ADD THIS LINE
+// Initialize on startup
+chrome.runtime.onStartup.addListener(async () => {
+    await restoreState();
+    await initializeDailyLimit();
+    await recoverAutoPauseState();
 });
 
-chrome.runtime.onInstalled.addListener(() => {
-    restoreBackgroundState();
-    initializeDailyLimit();
-    recoverAutoPauseState(); // ADD THIS LINE
+chrome.runtime.onInstalled.addListener(async () => {
+    await restoreState();
+    await initializeDailyLimit();
+    await recoverAutoPauseState();
 });
 
-restoreBackgroundState();
-recoverAutoPauseState(); // ADD THIS LINE
+// Initialize immediately
+(async () => {
+    await restoreState();
+    await initializeDailyLimit();
+    await recoverAutoPauseState();
+})();

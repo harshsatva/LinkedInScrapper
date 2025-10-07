@@ -1,6 +1,9 @@
 let pageReadySent = false;
 let isProcessingScrape = false;
+let scrapeStartTime = null;
+const MAX_SCRAPE_TIME = 180000; // 3 minutes timeout
 
+// Improved message handler with better error handling
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     console.log(`📨 Content script received: ${request.action}`);
     
@@ -10,28 +13,51 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
     
     if (request.action === "scrapeProfile") {
+        // Check if already processing
         if (isProcessingScrape) {
-            console.warn("⚠️ Already processing a scrape, ignoring duplicate request");
-            sendResponse({ status: "already_processing" });
-            return true;
+            const elapsed = Date.now() - (scrapeStartTime || 0);
+            
+            // If stuck for more than 3 minutes, reset and allow retry
+            if (elapsed > MAX_SCRAPE_TIME) {
+                console.warn(`⚠️ Previous scrape timed out (${Math.floor(elapsed/1000)}s), allowing retry`);
+                isProcessingScrape = false;
+                scrapeStartTime = null;
+            } else {
+                console.warn(`⚠️ Already processing (${Math.floor(elapsed/1000)}s elapsed), ignoring duplicate`);
+                sendResponse({ status: "already_processing" });
+                return true;
+            }
         }
         
         isProcessingScrape = true;
-        handleScrapeProfile(sendResponse);
-        return true; // Keep channel open
+        scrapeStartTime = Date.now();
+        
+        // Handle scraping with proper error recovery
+        handleScrapeProfile()
+            .then(result => {
+                sendResponse(result);
+            })
+            .catch(error => {
+                console.error("❌ Scrape failed:", error);
+                sendResponse({ status: "error", message: error.message });
+            })
+            .finally(() => {
+                isProcessingScrape = false;
+                scrapeStartTime = null;
+            });
+        
+        return true; // Keep channel open for async response
     }
     
     return false;
 });
-
-const MIN_DELAY_SECONDS = 5;
-const MAX_DELAY_SECONDS = 10;
 
 function waitForLinkedInProfile(maxWait = 4000) {
     return new Promise((resolve) => {
         const start = Date.now();
         const checkInterval = 150;
 
+        // Check immediately first
         if (document.querySelector(".pv-top-card") ||
             document.querySelector("h1") ||
             document.querySelector(".text-heading-xlarge")) {
@@ -56,10 +82,24 @@ function waitForLinkedInProfile(maxWait = 4000) {
     });
 }
 
+// Improved pageReady with deduplication
 (async () => {
-    if (pageReadySent) {
-        console.log("📌 pageReady already sent, skipping");
-        return;
+    // Use session storage to prevent duplicates across injections
+    const sessionKey = 'linkedin_scraper_page_ready_sent';
+    const currentUrl = window.location.href;
+    
+    try {
+        const lastSent = sessionStorage.getItem(sessionKey);
+        if (lastSent === currentUrl) {
+            console.log("📌 pageReady already sent for this URL, skipping");
+            return;
+        }
+    } catch (e) {
+        // SessionStorage might fail, fall back to variable check
+        if (pageReadySent) {
+            console.log("📌 pageReady already sent (fallback check), skipping");
+            return;
+        }
     }
     
     const hasContent = await waitForLinkedInProfile(4000);
@@ -68,28 +108,36 @@ function waitForLinkedInProfile(maxWait = 4000) {
         console.warn("⚠️ LinkedIn content not found after 4s");
     }
     
-    pageReadySent = true;
-
     try {
         await chrome.runtime.sendMessage({
             action: "pageReady",
-            url: window.location.href,
+            url: currentUrl,
             hasContent
         });
+        
+        pageReadySent = true;
+        try {
+            sessionStorage.setItem(sessionKey, currentUrl);
+        } catch (e) {
+            // Ignore sessionStorage errors
+        }
+        
         console.log("✅ pageReady sent successfully");
     } catch (error) {
         console.error("❌ Failed to send pageReady message:", error);
-        pageReadySent = false; // Reset on failure
         
-        // Retry once after 1 second
+        // Single retry after 1 second
         setTimeout(async () => {
             try {
                 await chrome.runtime.sendMessage({
                     action: "pageReady",
-                    url: window.location.href,
+                    url: currentUrl,
                     hasContent
                 });
                 pageReadySent = true;
+                try {
+                    sessionStorage.setItem(sessionKey, currentUrl);
+                } catch (e) {}
                 console.log("✅ pageReady sent on retry");
             } catch (retryError) {
                 console.error("❌ Retry failed:", retryError);
@@ -115,14 +163,6 @@ function humanDelay() {
     });
 }
 
-async function smartHumanBehavior() {
-    if (Math.random() < 0.6) {
-        return 'quick';
-    } else {
-        return 'detailed';
-    }
-}
-
 async function simulateHumanClicks() {
     const clickableSelectors = [
         'h1',
@@ -130,9 +170,7 @@ async function simulateHumanClicks() {
         '.text-body-small',
         'span[aria-hidden="true"]',
         '.pv-text-details__left-panel',
-        '.artdeco-button',
         'section h2',
-        '.pv-about-section',
         'li.artdeco-list__item'
     ];
 
@@ -146,36 +184,34 @@ async function simulateHumanClicks() {
             if (elements.length > 0) {
                 const randomElement = elements[Math.floor(Math.random() * elements.length)];
 
-                if (!randomElement.classList.contains('artdeco-button')) {
-                    const hoverEvent = new MouseEvent('mouseenter', {
-                        bubbles: true,
-                        cancelable: true,
-                        clientX: randomElement.getBoundingClientRect().left + 10,
-                        clientY: randomElement.getBoundingClientRect().top + 10
-                    });
-                    randomElement.dispatchEvent(hoverEvent);
+                const hoverEvent = new MouseEvent('mouseenter', {
+                    bubbles: true,
+                    cancelable: true,
+                    clientX: randomElement.getBoundingClientRect().left + 10,
+                    clientY: randomElement.getBoundingClientRect().top + 10
+                });
+                randomElement.dispatchEvent(hoverEvent);
 
-                    await new Promise(resolve => setTimeout(resolve, Math.random() * 500 + 400));
+                await new Promise(resolve => setTimeout(resolve, Math.random() * 500 + 400));
 
-                    if (randomElement.textContent && randomElement.textContent.length > 10) {
-                        try {
-                            const selection = window.getSelection();
-                            const range = document.createRange();
-                            range.selectNodeContents(randomElement);
-                            selection.removeAllRanges();
-                            selection.addRange(range);
+                if (randomElement.textContent && randomElement.textContent.length > 10) {
+                    try {
+                        const selection = window.getSelection();
+                        const range = document.createRange();
+                        range.selectNodeContents(randomElement);
+                        selection.removeAllRanges();
+                        selection.addRange(range);
 
-                            await new Promise(resolve => setTimeout(resolve, Math.random() * 600 + 400));
+                        await new Promise(resolve => setTimeout(resolve, Math.random() * 600 + 400));
 
-                            selection.removeAllRanges();
-                        } catch (e) {
-
-                        }
+                        selection.removeAllRanges();
+                    } catch (e) {
+                        // Ignore selection errors
                     }
                 }
             }
         } catch (error) {
-
+            // Ignore interaction errors
         }
 
         await new Promise(resolve => setTimeout(resolve, Math.random() * 1200 + 800));
@@ -185,7 +221,6 @@ async function simulateHumanClicks() {
 async function humanScrolling() {
     const scrollHeight = document.body.scrollHeight;
     const viewportHeight = window.innerHeight;
-
     const scrollCount = Math.floor(Math.random() * 4) + 5;
 
     for (let i = 0; i < scrollCount; i++) {
@@ -238,19 +273,7 @@ function randomViewDuration(sectionType = 'default') {
     };
 
     const [min, max] = durations[sectionType] || durations.default;
-    const duration = Math.random() * (max - min) + min;
-
-    return duration;
-}
-
-async function betweenProfilesDelay() {
-    const delay = Math.random() * 1500 + 1200;
-
-    if (Math.random() < 0.2) {
-        await new Promise(resolve => setTimeout(resolve, Math.random() * 1500 + 1000));
-    }
-
-    await new Promise(resolve => setTimeout(resolve, delay));
+    return Math.random() * (max - min) + min;
 }
 
 async function dataExtractionPause(dataType) {
@@ -261,12 +284,12 @@ async function dataExtractionPause(dataType) {
         'location': [200, 500],
         'experience': [600, 1200],
         'education': [500, 1000],
-        'about': [800, 1500]
+        'about': [800, 1500],
+        'connections': [300, 600]
     };
 
     const [min, max] = pauseTimes[dataType] || [300, 600];
     const pause = Math.random() * (max - min) + min;
-
     await new Promise(resolve => setTimeout(resolve, pause));
 }
 
@@ -276,34 +299,6 @@ function safeText(element) {
     } catch {
         return "";
     }
-}
-
-function waitForElement(selector, timeout = 2000) {
-    return new Promise((resolve, reject) => {
-        const element = document.querySelector(selector);
-        if (element) {
-            resolve(element);
-            return;
-        }
-
-        const observer = new MutationObserver(() => {
-            const element = document.querySelector(selector);
-            if (element) {
-                observer.disconnect();
-                resolve(element);
-            }
-        });
-
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true
-        });
-
-        setTimeout(() => {
-            observer.disconnect();
-            reject(new Error(`Element ${selector} not found within ${timeout}ms`));
-        }, timeout);
-    });
 }
 
 async function extractAboutSection() {
@@ -345,8 +340,7 @@ async function extractAboutSection() {
                 "div.full-width.t-14.t-normal.t-black span[aria-hidden='true']",
                 ".pv-about__summary-text",
                 "div[class*='full-width t-14 t-normal t-black'] span[aria-hidden='true']",
-                "div.qmdGMKYuIypnxyEHNTIvfxuATDBMXQom span[aria-hidden='true']",
-                "div.FwOlsjQqkKryZHlZOACWZtVIHRMuhoM span"
+                "div[class*='full-width'] span[aria-hidden='true']" // More flexible
             ];
 
             for (const selector of textSelectors) {
@@ -363,22 +357,20 @@ async function extractAboutSection() {
             }
 
             if (!aboutText) {
-                try {
-                    const lines = document.querySelectorAll(
-                        ".lt-line-clamp__raw-line, .lt-line-clamp__line"
-                    );
-                    if (lines.length > 0) {
-                        aboutText = Array.from(lines)
-                            .map(l => safeText(l))
-                            .filter(text => text)
-                            .join("\n")
-                            .trim();
-                    }
-                } catch (e) {
+                const lines = document.querySelectorAll(
+                    ".lt-line-clamp__raw-line, .lt-line-clamp__line"
+                );
+                if (lines.length > 0) {
+                    aboutText = Array.from(lines)
+                        .map(l => safeText(l))
+                        .filter(text => text)
+                        .join("\n")
+                        .trim();
                 }
             }
         }
     } catch (error) {
+        console.error('❌ Error extracting about:', error);
     }
 
     if (aboutText) {
@@ -395,8 +387,7 @@ async function extractAboutSection() {
 async function extractExperience() {
     const experienceData = {
         "Experience": "",
-        "Current Position": "",
-        "Current Company URL": ""
+        "Current Position": ""
     };
 
     try {
@@ -405,23 +396,16 @@ async function extractExperience() {
         const experienceEntries = [];
         let expItems = [];
 
-        // Find experience section using the anchor
         const anchor = document.querySelector("div#experience");
         if (anchor) {
             const section = anchor.closest("section");
             if (section) {
-                // Get the first UL in the section (don't rely on obfuscated classes)
                 const ul = section.querySelector("ul");
                 if (ul) {
-                    // Get all LI elements
                     expItems = Array.from(ul.querySelectorAll("li"));
-                    
-                    // Filter to only keep actual experience items (not nested items like entity piles)
                     expItems = expItems.filter(li => {
-                        // Exclude nested items that are part of entity piles
                         return !li.classList.contains('ivm-entity-pile__img-item--stacked');
                     });
-                    
                     console.log(`✅ Found ${expItems.length} experience items`);
                 }
             }
@@ -435,7 +419,6 @@ async function extractExperience() {
         expItems.forEach((item, index) => {
             let role = "";
             
-            // Try multiple selectors for role/title
             const roleSelectors = [
                 ".mr1.t-bold span[aria-hidden='true']",
                 ".hoverable-link-text.t-bold span[aria-hidden='true']",
@@ -447,16 +430,11 @@ async function extractExperience() {
                 const el = item.querySelector(sel);
                 if (el) {
                     role = safeText(el);
-                    if (role) {
-                        console.log(`  ✅ Role: ${role}`);
-                        break;
-                    }
+                    if (role) break;
                 }
             }
 
             let companyName = "";
-            
-            // Try multiple selectors for company
             const compSelectors = [
                 "span.t-14.t-normal span[aria-hidden='true']",
                 ".t-14.t-normal span[aria-hidden='true']"
@@ -466,27 +444,12 @@ async function extractExperience() {
                 const elements = item.querySelectorAll(sel);
                 for (const el of elements) {
                     const txt = safeText(el);
-                    // Skip duration indicators and employment types
                     if (txt && !txt.match(/(·|yr|mo|Present|Full-time|Part-time|Contract|Freelance)/i)) {
                         companyName = txt;
-                        console.log(`  ✅ Company: ${companyName}`);
                         break;
                     }
                 }
                 if (companyName) break;
-            }
-
-            // Extract company URL for first position only
-            if (index === 0) {
-                const companyLink = item.querySelector('a[data-field="experience_company_logo"]');
-                if (companyLink) {
-                    const companyUrl = companyLink.getAttribute('href');
-                    if (companyUrl) {
-                        experienceData["Current Company URL"] = companyUrl.startsWith('http') ?
-                            companyUrl : `https://www.linkedin.com${companyUrl}`;
-                        console.log(`  ✅ Current Company URL: ${experienceData["Current Company URL"]}`);
-                    }
-                }
             }
 
             let duration = "";
@@ -502,7 +465,6 @@ async function extractExperience() {
                     const txt = safeText(el);
                     if (txt && /(yr|mo|Present|–|-|\d{4})/.test(txt)) {
                         duration = txt;
-                        console.log(`  ✅ Duration: ${duration}`);
                         break;
                     }
                 }
@@ -512,10 +474,8 @@ async function extractExperience() {
             const locationSpans = item.querySelectorAll(".t-14.t-normal.t-black--light span[aria-hidden='true'], .t-black--light span[aria-hidden='true']");
             for (const span of locationSpans) {
                 const txt = safeText(span);
-                // Match location patterns
-                if (txt && /(Remote|Hybrid|On-site|United States|United Kingdom|India|Canada|Australia|,)/.test(txt) && !txt.match(/(yr|mo|Present|–|-)/)) {
+                if (txt && /(Remote|Hybrid|On-site|,)/.test(txt) && !txt.match(/(yr|mo|Present|–|-)/)) {
                     location = txt;
-                    console.log(`  ✅ Location: ${location}`);
                     break;
                 }
             }
@@ -529,21 +489,15 @@ async function extractExperience() {
 
                 const entry = parts.join(" ");
                 experienceEntries.push(entry);
-                console.log(`  ✅ Entry: ${entry}`);
 
                 if (index === 0) {
                     experienceData["Current Position"] = entry;
                 }
-            } else {
-                console.log(`  ⚠️ Skipping item ${index + 1} - no role or company found`);
             }
         });
 
         if (experienceEntries.length > 0) {
             experienceData["Experience"] = experienceEntries.join("\n");
-            console.log(`✅ Total experience entries: ${experienceEntries.length}`);
-        } else {
-            console.log('⚠️ No valid experience entries created');
         }
 
     } catch (error) {
@@ -590,7 +544,7 @@ async function extractEducation() {
             return "";
         }
 
-        eduItems.forEach((item, index) => {
+        eduItems.forEach((item) => {
             let degree = safeText(
                 item.querySelector("span.t-bold span[aria-hidden='true']") ||
                 item.querySelector(".pv-education-entity__degree")
@@ -610,6 +564,7 @@ async function extractEducation() {
             }
         });
     } catch (error) {
+        console.error('❌ Error extracting education:', error);
     }
 
     return educationEntries.join("\n");
@@ -617,13 +572,9 @@ async function extractEducation() {
 
 function formatProfileUrl(url) {
     if (!url) return "";
-
     let cleanUrl = url.split('?')[0];
     cleanUrl = cleanUrl.split('/details/')[0];
-
     cleanUrl = cleanUrl.replace(/\/$/, "").replace(/^https:\/\//i, "http://");
-
-    console.log(`🔗 Formatted URL: ${url} → ${cleanUrl}`);
     return cleanUrl;
 }
 
@@ -637,40 +588,18 @@ async function extractFollowersAndConnections() {
     try {
         await dataExtractionPause('connections');
 
-        // Method 1: Try the specific list class (less reliable due to obfuscation)
-        let list = document.querySelector('ul.FjiHBMZcXkqkYaWJqbNwtUZWOdHTqmyZnYrnTY');
+        // Find by semantic content rather than class names
+        const topCard = document.querySelector('.pv-text-details__left-panel, .ph5, [class*="pv-text-details"]');
+        let list = null;
         
-        // Method 2: Find by location - it's in the top card near the name
-        if (!list) {
-            console.log('⚠️ Trying alternative selector for followers/connections...');
-            
-            // Look for lists in the top profile card section
-            const topCard = document.querySelector('.pv-text-details__left-panel, .ph5');
-            if (topCard) {
-                const lists = topCard.querySelectorAll('ul');
-                // Find the list that contains follower/connection text
-                for (const ul of lists) {
-                    const text = ul.textContent.toLowerCase();
-                    if (text.includes('follower') || text.includes('connection')) {
-                        list = ul;
-                        console.log('✅ Found list using alternative method');
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Method 3: Most generic - find any UL with follower/connection text
-        if (!list) {
-            console.log('⚠️ Trying most generic selector...');
-            const allLists = document.querySelectorAll('ul');
-            for (const ul of allLists) {
+        if (topCard) {
+            const lists = topCard.querySelectorAll('ul');
+            for (const ul of lists) {
                 const text = ul.textContent.toLowerCase();
-                // Must contain both indicators and be relatively short (not a long content list)
                 if ((text.includes('follower') || text.includes('connection')) && 
                     ul.querySelectorAll('li').length < 10) {
                     list = ul;
-                    console.log('✅ Found list using generic method');
+                    console.log('✅ Found list using semantic search');
                     break;
                 }
             }
@@ -680,33 +609,26 @@ async function extractFollowersAndConnections() {
             console.log('❌ Followers/Connections list not found');
             return data;
         }
-        
-        console.log('✅ Found followers/connections list');
 
         const allLiItems = list.querySelectorAll('li');
         console.log(`📊 Found ${allLiItems.length} list items`);
 
-        allLiItems.forEach((li, index) => {
+        allLiItems.forEach((li) => {
             const text = li.textContent.trim().toLowerCase();
-            
-            // Find the bold number (the count)
-            const boldSpan = li.querySelector('span.t-bold, .t-bold');
+            const boldSpan = li.querySelector('span.t-bold, .t-bold, span[class*="bold"]');
 
             if (boldSpan) {
                 const value = boldSpan.textContent.trim();
-                console.log(`  📌 LI ${index}: "${text.substring(0, 50)}..." | Bold value: "${value}"`);
 
                 if (text.includes('follower')) {
                     data.followers = value;
-                    console.log(`  ✅ Followers extracted: ${value}`);
+                    console.log(`  ✅ Followers: ${value}`);
                 } else if (text.includes('connection')) {
                     data.connections = value;
-                    console.log(`  ✅ Connections extracted: ${value}`);
+                    console.log(`  ✅ Connections: ${value}`);
                 }
             }
         });
-
-        console.log('📋 Final followers/connections data:', data);
 
     } catch (error) {
         console.error("❌ Error extracting followers/connections:", error);
@@ -715,50 +637,37 @@ async function extractFollowersAndConnections() {
     return data;
 }
 
+// Skills and Interests extraction with improved error recovery
 async function extractSkills() {
     console.log('🔍 Starting extractSkills...');
     const skillsData = [];
+    const originalUrl = window.location.href;
 
     try {
         await dataExtractionPause('skills');
 
-        const showAllBtn = Array.from(document.querySelectorAll('a.optional-action-target-wrapper'))
-            .find(a => a.textContent.trim().startsWith('Show all') && a.textContent.includes('skills'));
+        const showAllBtn = Array.from(document.querySelectorAll('a.optional-action-target-wrapper, a[href*="details/skills"]'))
+            .find(a => {
+                const text = a.textContent.trim().toLowerCase();
+                return text.includes('show all') && text.includes('skill');
+            });
 
         if (!showAllBtn) {
             console.log("❌ Show All Skills button not found");
             return "";
         }
-        console.log('✅ Found "Show all skills" button');
 
         await new Promise(resolve => setTimeout(resolve, Math.random() * 800 + 600));
         showAllBtn.click();
-        console.log("✅ Clicked 'Show all skills' button");
 
-        const waitForSkills = () => {
-            return new Promise((resolve) => {
-                const maxWait = 6000;
-                const startTime = Date.now();
-                const interval = setInterval(() => {
-                    const skillItems = document.querySelectorAll('li.pvs-list__paged-list-item');
-                    if (skillItems.length > 0) {
-                        clearInterval(interval);
-                        console.log(`✅ Skills loaded after ${Date.now() - startTime}ms`);
-                        resolve(skillItems);
-                    } else if (Date.now() - startTime > maxWait) {
-                        clearInterval(interval);
-                        console.log('⏱️ Timeout waiting for skills');
-                        resolve([]);
-                    }
-                }, 500);
-            });
-        };
+        // Wait for skills page
+        await new Promise(resolve => setTimeout(resolve, 3000));
 
-        const skillItems = await waitForSkills();
+        const skillItems = document.querySelectorAll('li.pvs-list__paged-list-item, li[class*="pvs-list"]');
 
         if (skillItems.length === 0) {
-            console.log("❌ No skills found after waiting");
-            await navigateBackToProfile();
+            console.log("❌ No skills found");
+            await safeNavigateBack(originalUrl);
             return "";
         }
 
@@ -767,141 +676,87 @@ async function extractSkills() {
         await slowScrollThroughSkills();
 
         skillItems.forEach((item, index) => {
-            const skillLink = item.querySelector('a[data-field="skill_page_skill_topic"]');
-            const skillName = skillLink?.querySelector('div.t-bold span[aria-hidden="true"]')?.textContent.trim();
-            const endorsementEl = item.querySelector('div.t-14 span[aria-hidden="true"]');
+            const skillLink = item.querySelector('a[data-field="skill_page_skill_topic"], a[href*="/details/skills/"]');
+            const skillName = skillLink?.querySelector('div.t-bold span[aria-hidden="true"], .t-bold span')?.textContent.trim();
+            const endorsementEl = item.querySelector('div.t-14 span[aria-hidden="true"], .t-14 span');
             const endorsements = endorsementEl?.textContent.trim() || "0";
 
             if (skillName) {
                 skillsData.push(`${skillName} (${endorsements})`);
-                if (index < 3) {
-                    console.log(`  📌 Skill ${index + 1}: ${skillName} - ${endorsements}`);
-                }
-            } else {
-                console.log(`  ⚠️ Skill ${index + 1}: Name not found`);
             }
         });
 
-        console.log(`✅ Extracted ${skillsData.length} skills successfully`);
+        console.log(`✅ Extracted ${skillsData.length} skills`);
 
-        console.log('⏳ Waiting 6-8 seconds on skills page...');
         await new Promise(resolve => setTimeout(resolve, Math.random() * 2000 + 6000));
-        console.log('✅ Wait completed');
-
-        console.log('🔙 Navigating back to profile...');
-        await navigateBackToProfile();
+        await safeNavigateBack(originalUrl);
 
     } catch (error) {
         console.error("❌ Error extracting skills:", error);
-        try {
-            await navigateBackToProfile();
-        } catch (backError) {
-            console.error("❌ Failed to navigate back:", backError);
-        }
+        await safeNavigateBack(originalUrl);
     }
 
-    console.log(`📋 Final skills data: ${skillsData.length} skills extracted`);
     return skillsData.join(" | ");
 }
 
 async function slowScrollThroughSkills() {
-    console.log('📜 Starting slow scroll through skills...');
-
-    const scrollHeight = document.body.scrollHeight;
-    const viewportHeight = window.innerHeight;
     const scrollCount = Math.floor(Math.random() * 3) + 4;
 
     for (let i = 0; i < scrollCount; i++) {
-        const scrollPercent = Math.random() * 0.2 + 0.1;
-        const currentScroll = window.pageYOffset;
-        const maxScroll = scrollHeight - viewportHeight;
-
-        const scrollTo = Math.min(currentScroll + (scrollPercent * viewportHeight), maxScroll);
-
-        window.scrollTo({
-            top: scrollTo,
-            behavior: 'smooth'
-        });
-
-        const pauseTime = Math.random() * 1200 + 1000;
-        await new Promise(resolve => setTimeout(resolve, pauseTime));
+        const scrollTo = window.pageYOffset + (window.innerHeight * 0.3);
+        window.scrollTo({ top: scrollTo, behavior: 'smooth' });
+        await new Promise(resolve => setTimeout(resolve, Math.random() * 1200 + 1000));
     }
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
     await new Promise(resolve => setTimeout(resolve, 1000));
 }
 
-async function navigateBackToProfile() {
-    console.log('🔙 Starting navigateBackToProfile...');
+// Improved navigation with fallback
+async function safeNavigateBack(originalUrl) {
+    console.log('🔙 Safe navigate back...');
+    
     try {
         const backButtonSelectors = [
             'button[aria-label="Back to the main profile page"]',
-            'button.artdeco-button--circle[aria-label*="Back"]',
-            '.display-flex.justify-flex-start.align-items-center button.artdeco-button--circle'
+            'button[aria-label*="Back"]',
+            'button.artdeco-button--circle[aria-label*="Back"]'
         ];
 
         let backButton = null;
-
         for (const selector of backButtonSelectors) {
             backButton = document.querySelector(selector);
-            if (backButton) {
-                console.log(`✅ Found back button using selector: ${selector}`);
-                break;
-            }
+            if (backButton) break;
         }
 
         if (!backButton) {
             const svgUse = document.querySelector('svg use[href="#arrow-left-medium"]');
             if (svgUse) {
                 backButton = svgUse.closest('button');
-                if (backButton) {
-                    console.log('✅ Found back button using SVG icon');
-                }
             }
         }
 
-        if (!backButton) {
-            console.log("⚠️ Back button not found, using browser history...");
+        if (backButton) {
+            backButton.click();
+            await new Promise(resolve => setTimeout(resolve, 2500));
+        } else {
+            console.log("⚠️ Back button not found, using history.back()");
             window.history.back();
             await new Promise(resolve => setTimeout(resolve, 2500));
-            console.log('✅ Browser history.back() executed');
-            return;
         }
 
-        console.log("✅ Clicking back button...");
-        backButton.click();
-
-        console.log('⏳ Waiting for navigation to complete...');
-        await new Promise(resolve => setTimeout(resolve, 2500));
-
-        const maxRetries = 5;
-        let retries = 0;
-
-        while (retries < maxRetries) {
-            const profileElements = [
-                document.querySelector("h1.text-heading-xlarge"),
-                document.querySelector(".pv-text-details__left-panel"),
-                document.querySelector("div#experience")
-            ];
-
-            const foundElements = profileElements.filter(el => el !== null);
-
-            if (foundElements.length >= 2) {
-                console.log(`✅ Successfully navigated back to profile page (${foundElements.length}/3 elements found)`);
-                break;
-            }
-
-            console.log(`⏳ Waiting for profile page to load... retry ${retries + 1}/${maxRetries}`);
-            await new Promise(resolve => setTimeout(resolve, 600));
-            retries++;
+        // Verify we're back - if not, force navigate
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (!window.location.href.includes('/in/')) {
+            console.log("⚠️ Not on profile, forcing navigation");
+            window.location.href = originalUrl;
+            await new Promise(resolve => setTimeout(resolve, 3000));
         }
-
-        await new Promise(resolve => setTimeout(resolve, 1200));
-        console.log('✅ Navigation complete with buffer');
 
     } catch (error) {
-        console.error("❌ Error in navigateBackToProfile:", error);
-        throw error;
+        console.error("❌ Navigate back failed, forcing reload:", error);
+        window.location.href = originalUrl;
+        await new Promise(resolve => setTimeout(resolve, 3000));
     }
 }
 
@@ -919,76 +774,49 @@ async function extractInterests() {
 
         const interestsSection = document.querySelector('div#interests, section[data-section="interests"]');
         if (!interestsSection) {
-            console.log("❌ Interests section not found on page");
+            console.log("❌ Interests section not found");
             return "";
         }
-        console.log('✅ Found interests section');
 
         interestsSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
         await new Promise(resolve => setTimeout(resolve, 2000));
 
-        const allShowAllLinks = Array.from(document.querySelectorAll('a.optional-action-target-wrapper'));
-
-        console.log(`📊 Found ${allShowAllLinks.length} optional-action-target-wrapper links`);
-
-        const interestsButtons = allShowAllLinks.filter(link => {
-            const text = link.textContent.trim().toLowerCase();
-            return text.includes('show all') && (
-                text.includes('top voices') ||
-                text.includes('companies') ||
-                text.includes('groups') ||
-                text.includes('newsletters') ||
-                text.includes('schools')
-            );
-        });
-
-        console.log(`📊 Found ${interestsButtons.length} interests-related Show all buttons`);
+        const interestsButtons = Array.from(document.querySelectorAll('a.optional-action-target-wrapper'))
+            .filter(link => {
+                const text = link.textContent.trim().toLowerCase();
+                return text.includes('show all') && (
+                    text.includes('companies') ||
+                    text.includes('groups') ||
+                    text.includes('newsletters') ||
+                    text.includes('schools')
+                );
+            });
 
         if (interestsButtons.length === 0) {
-            console.log("❌ No interests 'Show all' buttons found - profile may not have interests");
+            console.log("❌ No interests buttons found");
             return "";
         }
 
         const firstButton = interestsButtons[0];
-        console.log(`✅ Clicking: "${firstButton.textContent.trim()}"`);
-
         await new Promise(resolve => setTimeout(resolve, Math.random() * 800 + 600));
         firstButton.click();
-
         await new Promise(resolve => setTimeout(resolve, 3000));
 
         function extractTabData(tabPanel, category) {
-            if (!tabPanel) {
-                console.warn(`⚠️ Tab panel for ${category} not found.`);
-                return;
-            }
+            if (!tabPanel) return;
 
-            const items = tabPanel.querySelectorAll('.artdeco-list__item');
-            if (items.length === 0) {
-                console.warn(`⚠️ No items found in ${category} tab.`);
-                return;
-            }
-
-            console.log(`📊 Found ${items.length} items in ${category} tab`);
+            const items = tabPanel.querySelectorAll('.artdeco-list__item, li[class*="list__item"]');
+            if (items.length === 0) return;
 
             const data = [];
-            items.forEach((item, index) => {
-                const link = item.querySelector('a.optional-action-target-wrapper');
-                const nameElement = item.querySelector('.t-bold span[aria-hidden="true"]');
-                const followerCountElement = item.querySelector('.pvs-entity__caption-wrapper');
+            items.forEach((item) => {
+                const nameElement = item.querySelector('.t-bold span[aria-hidden="true"], .t-bold span');
+                const followerCountElement = item.querySelector('.pvs-entity__caption-wrapper, [class*="caption-wrapper"]');
 
-                if (!nameElement) {
-                    console.warn(`⚠️ Interest item ${index + 1} in ${category}: Name element not found.`);
-                    return;
-                }
-
-                const name = nameElement.textContent.trim();
-                const followerCount = followerCountElement ? followerCountElement.textContent.trim() : '';
-
-                data.push(followerCount ? `${name} (${followerCount})` : name);
-
-                if (index < 2) {
-                    console.log(`  📌 ${category} ${index + 1}: ${name} ${followerCount ? '(' + followerCount + ')' : ''}`);
+                if (nameElement) {
+                    const name = nameElement.textContent.trim();
+                    const followerCount = followerCountElement ? followerCountElement.textContent.trim() : '';
+                    data.push(followerCount ? `${name} (${followerCount})` : name);
                 }
             });
 
@@ -998,19 +826,16 @@ async function extractInterests() {
 
         await slowScrollThroughModal();
 
-        const tabPanels = document.querySelectorAll('.artdeco-tabpanel');
-        console.log(`📊 Found ${tabPanels.length} tab panels`);
-
-        tabPanels.forEach((panel, index) => {
+        const tabPanels = document.querySelectorAll('.artdeco-tabpanel, [role="tabpanel"]');
+        tabPanels.forEach((panel) => {
             const ariaLabelledBy = panel.getAttribute('aria-labelledby');
-
             const tabButton = document.getElementById(ariaLabelledBy);
+            
             if (tabButton) {
                 const tabText = tabButton.textContent.trim().toLowerCase();
-                console.log(`📑 Panel ${index + 1}: "${tabText}"`);
-
+                
                 if (tabText.includes('voice')) {
-                    console.log('  ⏭️ Skipping Top Voices');
+                    // Skip Top Voices
                 } else if (tabText.includes('compan')) {
                     extractTabData(panel, 'companies');
                 } else if (tabText.includes('group')) {
@@ -1020,28 +845,17 @@ async function extractInterests() {
                 } else if (tabText.includes('school')) {
                     extractTabData(panel, 'schools');
                 }
-            } else {
-                console.log(`⚠️ Panel ${index + 1}: Tab button not found for aria-labelledby="${ariaLabelledBy}"`);
             }
         });
 
-        console.log('📋 Extracted interests summary:', {
-            companies: interestsData.companies.length,
-            groups: interestsData.groups.length,
-            newsletters: interestsData.newsletters.length,
-            schools: interestsData.schools.length
-        });
-
-        console.log('⏳ Waiting 4-6 seconds before closing modal...');
         await new Promise(resolve => setTimeout(resolve, Math.random() * 2000 + 4000));
 
+        // Close modal
         const closeBtn = document.querySelector('button[data-test-modal-close-btn], button[aria-label*="Dismiss"]');
         if (closeBtn) {
             closeBtn.click();
-            console.log('✅ Closed interests modal using close button');
         } else {
             document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27 }));
-            console.log('✅ Closed interests modal using ESC key');
         }
 
         await new Promise(resolve => setTimeout(resolve, 1000));
@@ -1056,33 +870,18 @@ async function extractInterests() {
     if (interestsData.newsletters.length > 0) formatted.push(`Newsletters: ${interestsData.newsletters.join(', ')}`);
     if (interestsData.schools.length > 0) formatted.push(`Schools: ${interestsData.schools.join(', ')}`);
 
-    const result = formatted.join(" | ");
-    console.log(`📋 Final interests result: ${result ? result.substring(0, 100) + '...' : 'No interests found'}`);
-    return result;
+    return formatted.join(" | ");
 }
 
 async function slowScrollThroughModal() {
-    console.log('📜 Slow scrolling through modal...');
-
     const modal = document.querySelector('.artdeco-modal__content, [role="dialog"]');
     if (!modal) return;
 
-    const scrollHeight = modal.scrollHeight;
-    const viewportHeight = modal.clientHeight;
     const scrollCount = Math.floor(Math.random() * 3) + 3;
 
     for (let i = 0; i < scrollCount; i++) {
-        const scrollPercent = Math.random() * 0.2 + 0.15;
-        const currentScroll = modal.scrollTop;
-        const maxScroll = scrollHeight - viewportHeight;
-
-        const scrollTo = Math.min(currentScroll + (scrollPercent * viewportHeight), maxScroll);
-
-        modal.scrollTo({
-            top: scrollTo,
-            behavior: 'smooth'
-        });
-
+        const scrollTo = modal.scrollTop + (modal.clientHeight * 0.3);
+        modal.scrollTo({ top: scrollTo, behavior: 'smooth' });
         await new Promise(resolve => setTimeout(resolve, Math.random() * 1200 + 1000));
     }
 
@@ -1094,7 +893,7 @@ async function extractLinkedInProfile() {
     console.log('🎯 ============ STARTING PROFILE EXTRACTION ============');
 
     const profileUrl = formatProfileUrl(window.location.href);
-    console.log(`📌 Captured profile URL at start: ${profileUrl}`);
+    console.log(`📌 Profile URL: ${profileUrl}`);
 
     const data = {
         "Name": "",
@@ -1111,93 +910,85 @@ async function extractLinkedInProfile() {
         "Skills": "",
         "Interests": "",
         "About": "",
-        "Profile Url": profileUrl,
+        "Profile Url": profileUrl
     };
 
     try {
+        // Name
         console.log('📝 Extracting Name...');
         await dataExtractionPause('name');
         const nameSelectors = ["h1", "div.text-heading-xlarge", "h1.text-heading-xlarge"];
         for (const selector of nameSelectors) {
-            try {
-                const nameElem = document.querySelector(selector);
-                const name = safeText(nameElem);
-                if (name && name.length > 1) {
-                    data["Name"] = name;
-                    console.log(`✅ Name extracted: ${name}`);
-                    break;
-                }
-            } catch (e) {
-                continue;
+            const nameElem = document.querySelector(selector);
+            const name = safeText(nameElem);
+            if (name && name.length > 1) {
+                data["Name"] = name;
+                console.log(`✅ Name: ${name}`);
+                break;
             }
         }
-        if (!data["Name"]) console.log('⚠️ Name not found');
 
+        // Designation
         console.log('📝 Extracting Designation...');
         await dataExtractionPause('title');
         const headlineSelectors = [
             "div.text-body-medium.break-words",
             "div.ph5 div.text-body-medium",
-            ".pv-text-details__left-panel .text-body-medium"
+            ".pv-text-details__left-panel .text-body-medium",
+            "[class*='text-body-medium']"
         ];
         for (const selector of headlineSelectors) {
-            try {
-                const headlineElem = document.querySelector(selector);
-                const designation = safeText(headlineElem);
-                if (designation && designation.length > 1) {
-                    data["Designation"] = designation;
-                    console.log(`✅ Designation extracted: ${designation}`);
-                    break;
-                }
-            } catch (e) {
-                continue;
+            const headlineElem = document.querySelector(selector);
+            const designation = safeText(headlineElem);
+            if (designation && designation.length > 1) {
+                data["Designation"] = designation;
+                console.log(`✅ Designation: ${designation}`);
+                break;
             }
         }
-        if (!data["Designation"]) console.log('⚠️ Designation not found');
 
+        // Location
         console.log('📝 Extracting Location...');
         await dataExtractionPause('location');
         const locationSelectors = [
             "span.text-body-small.inline.t-black--light.break-words",
             ".pv-text-details__left-panel .pb2 .text-body-small",
-            "div.ph5 span.text-body-small"
+            "div.ph5 span.text-body-small",
+            "[class*='text-body-small'][class*='black--light']"
         ];
         for (const selector of locationSelectors) {
-            try {
-                const locationElem = document.querySelector(selector);
-                const location = safeText(locationElem);
-                if (location && location.length > 1) {
-                    data["Location"] = location;
-                    const parts = location.split(",").map(p => p.trim());
-                    if (parts.length === 3) {
-                        data["City"] = parts[0];
-                        data["State"] = parts[1];
-                        data["Country"] = parts[2];
-                    } else if (parts.length === 2) {
-                        data["City"] = parts[0];
-                        data["Country"] = parts[1];
-                    } else if (parts.length === 1) {
-                        data["Country"] = parts[0];
-                    }
-                    console.log(`✅ Location extracted: ${location}`);
-                    break;
+            const locationElem = document.querySelector(selector);
+            const location = safeText(locationElem);
+            if (location && location.length > 1) {
+                data["Location"] = location;
+                const parts = location.split(",").map(p => p.trim());
+                if (parts.length === 3) {
+                    data["City"] = parts[0];
+                    data["State"] = parts[1];
+                    data["Country"] = parts[2];
+                } else if (parts.length === 2) {
+                    data["City"] = parts[0];
+                    data["Country"] = parts[1];
+                } else if (parts.length === 1) {
+                    data["Country"] = parts[0];
                 }
-            } catch (e) {
-                continue;
+                console.log(`✅ Location: ${location}`);
+                break;
             }
         }
-        if (!data["Location"]) console.log('⚠️ Location not found');
 
+        // Followers & Connections
         const followersConnections = await extractFollowersAndConnections();
         data["Followers"] = followersConnections.followers;
         data["Connections"] = followersConnections.connections;
 
+        // Experience
         console.log('📝 Extracting Experience...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('experience')));
         const experienceData = await extractExperience();
         if (experienceData["Experience"]) {
             data["Experience"] = experienceData["Experience"];
-            console.log(`✅ Experience extracted: ${experienceData["Experience"].substring(0, 50)}...`);
+            console.log(`✅ Experience extracted`);
         }
         if (experienceData["Current Position"]) {
             data["Current Position"] = experienceData["Current Position"];
@@ -1205,36 +996,33 @@ async function extractLinkedInProfile() {
             data["Current Position"] = data["Designation"];
         }
 
+        // Education
         console.log('📝 Extracting Education...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('education')));
         data["Education"] = await extractEducation();
         if (data["Education"]) {
-            console.log(`✅ Education extracted: ${data["Education"].substring(0, 50)}...`);
-        } else {
-            console.log('⚠️ Education not found');
+            console.log(`✅ Education extracted`);
         }
 
+        // Skills
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('default')));
         data["Skills"] = await extractSkills();
 
+        // Interests
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('default')));
         data["Interests"] = await extractInterests();
 
-        console.log('📝 Extracting About section...');
+        // About
+        console.log('📝 Extracting About...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('about')));
         data["About"] = await extractAboutSection();
         if (data["About"]) {
-            console.log(`✅ About extracted: ${data["About"].substring(0, 50)}...`);
-        } else {
-            console.log('⚠️ About section not found');
+            console.log(`✅ About extracted`);
         }
 
-        console.log(`✅ Final Profile URL: ${data["Profile Url"]}`);
-
     } catch (error) {
-        console.error('❌ Critical error in extractLinkedInProfile:', error);
+        console.error('❌ Critical error in extraction:', error);
     }
-    console.log('📤 ABOUT TO SEND PROFILE to background');
 
     return data;
 }
@@ -1269,11 +1057,11 @@ async function waitForDOMToSettle() {
         const loadedElements = criticalElements.filter(el => el !== null);
 
         if (loadedElements.length >= 2) {
-            console.log(`✅ DOM settled - found ${loadedElements.length} critical elements`);
+            console.log(`✅ DOM settled - ${loadedElements.length} critical elements found`);
             break;
         }
 
-        console.log(`⏳ DOM still loading... retry ${retries + 1}/${maxRetries}`);
+        console.log(`⏳ DOM loading... retry ${retries + 1}/${maxRetries}`);
         await new Promise(resolve => setTimeout(resolve, 500));
         retries++;
     }
@@ -1282,29 +1070,26 @@ async function waitForDOMToSettle() {
     await new Promise(resolve => setTimeout(resolve, finalBuffer));
 }
 
-async function handleScrapeProfile(sendResponse) {
-    // ✅ Respond IMMEDIATELY to keep message channel alive
-    sendResponse({ status: "scraping_started" });
-    console.log("✅ Acknowledged scrape command, beginning work...");
+async function handleScrapeProfile() {
+    console.log("🎯 handleScrapeProfile started");
     
     try {
         await waitForDOMToSettle();
 
         const initialDelay = 1000 + (Math.random() * 1000);
-        console.log(`🎯 Starting profile interaction after ${Math.round(initialDelay / 1000)}s additional delay`);
+        console.log(`⏳ Initial delay: ${Math.round(initialDelay / 1000)}s`);
         await new Promise(resolve => setTimeout(resolve, initialDelay));
 
-        console.log(`📜 Beginning human-like scrolling...`);
+        console.log(`📜 Human scrolling...`);
         await humanScrolling();
 
-        console.log(`🖱️ Starting human-like text interactions...`);
+        console.log(`🖱️ Human clicks...`);
         await simulateHumanClicks();
 
-        console.log(`⏸️ Taking human-like reading break...`);
+        console.log(`⏸️ Human delay...`);
         await humanDelay();
 
         if (Math.random() < 0.4) {
-            console.log(`👆 Interacting with page sections...`);
             const sections = document.querySelectorAll('section[data-section]');
             if (sections.length > 0) {
                 const randomSection = sections[Math.floor(Math.random() * sections.length)];
@@ -1313,12 +1098,11 @@ async function handleScrapeProfile(sendResponse) {
             }
         }
 
-        console.log(`📊 Beginning data extraction...`);
+        console.log(`📊 Extracting profile data...`);
         const profile = await extractLinkedInProfile();
 
-        console.log(`⏳ Final processing delay...`);
-        const finalDelay = Math.random() * 1000 + 800;
-        await new Promise(resolve => setTimeout(resolve, finalDelay));
+        console.log(`⏳ Final delay...`);
+        await new Promise(resolve => setTimeout(resolve, Math.random() * 1000 + 800));
 
         const columnOrder = [
             "Name", "Designation", "Current Position", "Location", "City", "State", "Country",
@@ -1329,25 +1113,26 @@ async function handleScrapeProfile(sendResponse) {
             orderedProfile[col] = profile[col] || "";
         }
 
-        // Send profile data back to background
+        // Send to background
         chrome.runtime.sendMessage({
             action: "profileScraped",
             profile: orderedProfile,
             url: window.location.href
         }).catch(err => {
-            console.error("❌ Failed to send profile data:", err);
+            console.error("❌ Failed to send profile:", err);
         });
 
-        console.log(`✅ Profile extraction completed successfully`);
+        console.log(`✅ Profile extraction completed`);
+        return { status: "success" };
 
     } catch (error) {
-        console.error("❌ Content script error:", error);
+        console.error("❌ Scrape error:", error);
         
-        // Send error back to background
+        // Send error to background
         chrome.runtime.sendMessage({
             action: "profileScraped",
             profile: {
-                "Name": `ERROR: ${error.toString()}`,
+                "Name": `ERROR: ${error.message}`,
                 "Designation": "",
                 "Current Position": "",
                 "Location": "",
@@ -1367,8 +1152,7 @@ async function handleScrapeProfile(sendResponse) {
         }).catch(err => {
             console.error("❌ Failed to send error:", err);
         });
-    } finally {
-        isProcessingScrape = false;
-        console.log("🔓 Content script ready for next profile");
+
+        return { status: "error", message: error.message };
     }
 }

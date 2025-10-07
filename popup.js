@@ -1,292 +1,163 @@
 let currentSheetData = null;
-let scrapedResults = [];
 let currentScrapingState = "idle";
 let autoPauseCountdown = null;
-let autoPauseTimeRemaining = 0;
-let maxScrapePerDay;
-let currentDailyScrapeCount;
+let maxScrapePerDay = 100;
+let currentDailyScrapeCount = 0;
+let syncInterval = null;
 
-let lastKnownState = null;
-let stateVerificationTimeout = null;
-let isUpdatingState = false;
-
-let statePersistTimeout = null;
-
-async function persistPopupState() {
-    if (statePersistTimeout) {
-        clearTimeout(statePersistTimeout);
-    }
-    
-    statePersistTimeout = setTimeout(async () => {
-        try {
-            const stateToSave = {
-                currentSheetData: currentSheetData,
-                scrapedResults: scrapedResults,
-                currentScrapingState: currentScrapingState,
-                lastPersistTime: Date.now()
-            };
-            
-            await chrome.storage.local.set({ popupState: stateToSave });
-            console.log("✅ Popup state persisted");
-        } catch (error) {
-            console.warn("⚠️ Could not persist popup state:", error);
-        }
-    }, 500); // Debounce by 500ms
-}
-
-async function restorePopupState() {
+// Single source of truth: always query background for state
+async function syncStateFromBackground() {
     try {
-        const stored = await chrome.storage.local.get(['popupState', 'sheetUrl']);
+        const statusResponse = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
         
-        if (stored.popupState) {
-            const state = stored.popupState;
-            
-            // Restore sheet data
-            if (state.currentSheetData && Array.isArray(state.currentSheetData)) {
-                currentSheetData = state.currentSheetData;
-                console.log(`✅ Restored ${currentSheetData.length} rows of sheet data`);
-                
-                // Populate dropdowns with restored headers
-                if (currentSheetData.length > 0) {
-                    populateDropdowns(currentSheetData[0]);
-                }
-            }
-            
-            // Restore scraped results
-            if (state.scrapedResults && Array.isArray(state.scrapedResults)) {
-                scrapedResults = state.scrapedResults;
-                console.log(`✅ Restored ${scrapedResults.length} scraped results`);
-                
-                // Update UI to show results
-                if (scrapedResults.length > 0) {
-                    const resultsSection = document.getElementById("resultsSection");
-                    const resultsCounter = document.getElementById("resultsCounter");
-                    if (resultsSection) resultsSection.classList.remove("hidden");
-                    if (resultsCounter) resultsCounter.textContent = `Results: ${scrapedResults.length}`;
-                }
-            }
-            
-            // Restore scraping state
-            if (state.currentScrapingState) {
-                currentScrapingState = state.currentScrapingState;
-                console.log(`✅ Restored scraping state: ${currentScrapingState}`);
-            }
-            
-            console.log("✅ Popup state fully restored");
+        if (!statusResponse) {
+            console.error("Failed to get status from background");
+            return false;
+        }
+
+        currentScrapingState = statusResponse.status;
+        
+        // Update UI based on background's state
+        updateButtonStates(currentScrapingState);
+        
+        // Get actual results for display
+        const resultsResponse = await chrome.runtime.sendMessage({ action: "getScrapingResults" });
+        if (resultsResponse && resultsResponse.results) {
+            updateResultsDisplay(resultsResponse.results.length);
         }
         
-        // Restore sheet URL in input field
-        if (stored.sheetUrl) {
-            const sheetUrlInput = document.getElementById("sheetUrl");
-            if (sheetUrlInput) {
-                // Extract the original sheet URL format from CSV URL
-                const match = stored.sheetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-                const gidMatch = stored.sheetUrl.match(/gid=(\d+)/);
-                if (match) {
-                    const sheetId = match[1];
-                    const gid = gidMatch ? gidMatch[1] : "0";
-                    const originalUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/edit#gid=${gid}`;
-                    sheetUrlInput.value = originalUrl;
-                    
-                    // Fetch and display sheet metadata
-                    fetchSheetMetadata(sheetId, gid);
-                }
-            }
-        }
-        
-    } catch (error) {
-        console.error("❌ Error restoring popup state:", error);
-    }
-}
-
-async function verifyScrapeState() {
-    if (isUpdatingState) {
-        console.log("🔄 State update in progress, skipping verification");
-        return;
-    }
-
-    try {
-        const response = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
-        if (response && response.status) {
-            if (response.status !== currentScrapingState) {
-                console.log(`🔄 State mismatch detected: popup=${currentScrapingState}, background=${response.status}`);
-
-                // FIXED: Prevent infinite loops by checking if state actually changed
-                if (!lastKnownState || lastKnownState !== response.status) {
-                    lastKnownState = response.status;
-
-                    if (response.isInAutoPause && currentScrapingState !== "auto-paused") {
-                        console.log("🔄 Background is in auto-pause, updating popup state");
-                        updateButtonStates("auto-paused");
-
-                        if (response.autoPauseTimeRemaining > 0) {
-                            startAutoPauseCountdown(response.autoPauseTimeRemaining);
-                        }
-                    } else {
-                        updateButtonStates(response.status);
-                    }
-                }
-            }
-            
-            // Sync results count from background
-            if (response.resultsCount !== undefined && response.resultsCount !== scrapedResults.length) {
-                console.log(`🔄 Syncing results count: ${scrapedResults.length} -> ${response.resultsCount}`);
-                // Request full results from background to sync
-                const resultsResponse = await chrome.runtime.sendMessage({ action: "getScrapingResults" });
-                if (resultsResponse && resultsResponse.results) {
-                    scrapedResults = resultsResponse.results;
-                    updateResultsDisplay();
-                    await persistPopupState();
-                }
-            }
-        }
-    } catch (error) {
-        console.error("❌ Error verifying scrape state:", error);
-    }
-}
-
-function updateResultsDisplay() {
-    const resultsSection = document.getElementById("resultsSection");
-    const resultsCounter = document.getElementById("resultsCounter");
-    
-    if (scrapedResults.length > 0) {
-        if (resultsSection) resultsSection.classList.remove("hidden");
-        if (resultsCounter) resultsCounter.textContent = `Results: ${scrapedResults.length}`;
-    } else {
-        if (resultsSection) resultsSection.classList.add("hidden");
-        if (resultsCounter) resultsCounter.textContent = "Results: 0";
-    }
-}
-
-function scheduleStateVerification(delay = 1000) {
-    if (stateVerificationTimeout) {
-        clearTimeout(stateVerificationTimeout);
-    }
-    stateVerificationTimeout = setTimeout(verifyScrapeState, delay);
-}
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    console.log("📨 Received message:", message.action);
-
-    try {
-        if (message.action === "autoPauseStarted") {
-            const restTimeSeconds = Math.floor(message.restTime / 1000);
-            updateStatus(`Auto-paused after ${message.recordsProcessed} records. Resting for ${Math.floor(restTimeSeconds / 60)}m ${restTimeSeconds % 60}s...`);
-            updateButtonStates("auto-paused");
-            startAutoPauseCountdown(restTimeSeconds);
-            persistPopupState(); // NEW: Persist state
-        }
-        else if (message.action === "autoPauseEnded") {
-            console.log("🔄 Auto-pause ended, cleaning up and resuming...");
+        // Handle auto-pause countdown
+        if (statusResponse.isInAutoPause && statusResponse.autoPauseTimeRemaining > 0) {
+            startAutoPauseCountdown(statusResponse.autoPauseTimeRemaining);
+        } else {
             stopAutoPauseCountdown();
+        }
+        
+        console.log(`Synced from background: ${currentScrapingState}`);
+        return true;
+    } catch (error) {
+        console.error("Failed to sync state from background:", error);
+        return false;
+    }
+}
 
-            if (message.naturalResume) {
-                updateStatus(`Auto-pause completed naturally. Resuming at ${message.currentIndex}/${message.total}...`);
-            } else {
-                updateStatus(`Auto-pause cancelled. Resuming at ${message.currentIndex}/${message.total}...`);
-            }
+// Message handler - only for UI updates, never modifies state
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    console.log("Received message:", message.action);
 
-            updateButtonStates("scraping");
-            scheduleStateVerification(1000);
-            persistPopupState(); // NEW: Persist state
-        }
-        else if (message.action === "scrapingProgress") {
-            const recordsSinceLastPush = message.recordsSinceLastPush || 0;
-            const messageText = `Processing ${message.currentIndex}/${message.total}`;
+    try {
+        switch (message.action) {
+            case "autoPauseStarted":
+                const restTimeSeconds = Math.floor(message.restTime / 1000);
+                updateStatus(`Auto-paused after ${message.recordsProcessed} records. Resting for ${Math.floor(restTimeSeconds / 60)}m ${restTimeSeconds % 60}s...`);
+                updateButtonStates("auto-paused");
+                startAutoPauseCountdown(restTimeSeconds);
+                break;
 
-            updateStatusWithAutoPush(messageText, recordsSinceLastPush);
-            currentScrapingState = "scraping";
-            updateButtonStates("scraping", true);
+            case "autoPauseEnded":
+                stopAutoPauseCountdown();
+                updateStatus(message.naturalResume ? 
+                    `Auto-pause completed. Resuming at ${message.currentIndex}/${message.total}...` :
+                    `Auto-pause cancelled. Resuming at ${message.currentIndex}/${message.total}...`);
+                updateButtonStates("scraping");
+                break;
 
-            if (message.profile) {
-                addResult(message.profile);
-                persistPopupState(); // NEW: Persist after adding result
-            }
-        }
-        else if (message.action === "scrapingCompleted") {
-            const messageText = `Completed: ${message.total} profiles scraped`;
-            updateStatus(messageText);
-            updateButtonStates("completed");
+            case "scrapingProgress":
+                const recordsSinceLastPush = message.recordsSinceLastPush || 0;
+                updateStatusWithAutoPush(`Processing ${message.currentIndex}/${message.total}`, recordsSinceLastPush);
+                updateButtonStates("scraping");
+                if (message.profile) {
+                    updateResultsDisplay(message.validRecordsCount || 0);
+                }
+                break;
 
-            if (message.results && message.results.length > 0) {
-                scrapedResults = message.results;
-                updateResultsDisplay();
-                persistPopupState(); // NEW: Persist final results
-            }
-        }
-        else if (message.action === "scrapingStopped") {
-            const recordsSinceLastPush = message.recordsSinceLastPush || 0;
-            const messageText = `Paused: ${message.completed}/${message.total} profiles`;
+            case "scrapingCompleted":
+                updateStatus(`Completed: ${message.total} profiles scraped`);
+                updateButtonStates("completed");
+                updateResultsDisplay(message.total || 0);
+                break;
 
-            updateStatusWithAutoPush(messageText, recordsSinceLastPush);
-            updateButtonStates("paused");
-            persistPopupState(); // NEW: Persist state
-        }
-        else if (message.action === "scrapingResumed") {
-            const recordsSinceLastPush = message.recordsSinceLastPush || 0;
-            const messageText = `Resumed: ${message.currentIndex + 1}/${message.total} profiles`;
+            case "scrapingStopped":
+                updateStatusWithAutoPush(`Paused: ${message.completed}/${message.total} profiles`, message.recordsSinceLastPush || 0);
+                updateButtonStates("paused");
+                break;
 
-            updateStatusWithAutoPush(messageText, recordsSinceLastPush);
-            updateButtonStates("scraping");
-            persistPopupState(); // NEW: Persist state
-        }
-        else if (message.action === "autoPushStarted") {
-            const messageText = `Auto-pushing ${message.recordCount} records to sheets...`;
-            updateStatus(messageText);
-        }
-        else if (message.action === "autoPushCompleted") {
-            const messageText = `Processing ${message.currentIndex}/${message.total} (Auto-push completed ✅)`;
-            updateStatus(messageText);
-        }
-        else if (message.action === "autoPushError") {
-            const errorMsg = message.isFinalPush ?
-                `Final auto-push failed: ${message.error}` :
-                `Auto-push failed: ${message.error}`;
-            console.error("❌ Auto-push error:", errorMsg);
-            updateStatus(errorMsg, true);
-        }
-        else if (message.action === "pushCompleted") {
-            const pushMsg = "Data pushed to sheets successfully! ✅";
-            updateStatus(pushMsg);
-            updateButtonStates(message.preservedState || "completed");
-        }
-        else if (message.action === "dailyScrapeCountUpdated") {
-            currentDailyScrapeCount = message.count;
-            updateScrapeLimitDisplay();
-        }
-        else if (message.action === "dailyLimitReached") {
-            updateStatus("Daily scrape limit reached!", true);
-            updateButtonStates("completed");
-            alert(`Daily limit of ${maxScrapePerDay} profiles reached. Limit resets tomorrow.`);
+            case "scrapingResumed":
+                updateStatusWithAutoPush(`Resumed: ${message.currentIndex + 1}/${message.total} profiles`, message.recordsSinceLastPush || 0);
+                updateButtonStates("scraping");
+                break;
+
+            case "autoPushStarted":
+                updateStatus(`Auto-pushing ${message.recordCount} records to sheets...`);
+                break;
+
+            case "autoPushCompleted":
+                updateStatus(`Processing ${message.currentIndex}/${message.total} (Auto-push completed)`);
+                break;
+
+            case "autoPushError":
+                console.error("Auto-push error:", message.error);
+                updateStatus(message.isFinalPush ? 
+                    `Final auto-push failed: ${message.error}` : 
+                    `Auto-push failed: ${message.error}`, true);
+                break;
+
+            case "pushCompleted":
+                updateStatus("Data pushed to sheets successfully! ✅ Refresh your sheet to see updates.");
+                updateButtonStates(message.preservedState || "completed");
+                
+                // Show helpful notification
+                if (message.resultCount > 0) {
+                    setTimeout(() => {
+                        updateStatus(`${message.resultCount} profiles pushed. Open Google Sheets and press Ctrl+R (or Cmd+R) to refresh.`);
+                    }, 2000);
+                }
+                break;
+
+            case "dailyScrapeCountUpdated":
+                currentDailyScrapeCount = message.count;
+                updateScrapeLimitDisplay();
+                break;
+
+            case "dailyLimitReached":
+                updateStatus("Daily scrape limit reached!", true);
+                updateButtonStates("completed");
+                alert(`Daily limit of ${maxScrapePerDay} profiles reached. Limit resets tomorrow.`);
+                break;
         }
 
         sendResponse({ status: "received" });
     } catch (error) {
-        console.error("❌ Error processing message:", error);
+        console.error("Error processing message:", error);
         sendResponse({ status: "error", message: error.message });
     }
 
-    return true; // Keep message channel open
+    return true;
 });
 
 async function refreshSheetData() {
     const sheetUrl = document.getElementById("sheetUrl").value.trim();
-    if (!sheetUrl) return false;
+    if (!sheetUrl) {
+        console.error("No sheet URL provided");
+        return false;
+    }
 
     const csvUrl = getCsvUrl(sheetUrl);
-    if (!csvUrl) return false;
+    if (!csvUrl) {
+        console.error("Invalid CSV URL");
+        return false;
+    }
 
     try {
         const res = await fetch(csvUrl);
         if (!res.ok) throw new Error(`Failed to fetch. Status: ${res.status}`);
 
         const csvText = await res.text();
-        const rows = parseCsv(csvText);
-        currentSheetData = rows;
-        await persistPopupState(); // NEW: Persist after refresh
+        currentSheetData = parseCsv(csvText);
+        console.log(`Refreshed sheet data: ${currentSheetData.length} rows`);
         return true;
     } catch (err) {
-        console.error("❌ Error refreshing sheet data:", err);
+        console.error("Error refreshing sheet data:", err);
         return false;
     }
 }
@@ -295,8 +166,9 @@ function getCsvUrl(sheetUrl) {
     try {
         const match = sheetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
         const gidMatch = sheetUrl.match(/gid=(\d+)/);
+        
         if (!match) {
-            console.error("❌ Could not extract Sheet ID from URL:", sheetUrl);
+            console.error("Could not extract Sheet ID from URL");
             return null;
         }
 
@@ -304,7 +176,7 @@ function getCsvUrl(sheetUrl) {
         const gid = gidMatch ? gidMatch[1] : "0";
         return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
     } catch (e) {
-        console.error("❌ Error parsing URL:", e);
+        console.error("Error parsing URL:", e);
         return null;
     }
 }
@@ -329,9 +201,8 @@ function parseCsv(csvText) {
                     current += '"';
                     i += 2;
                     continue;
-                } else {
-                    inQuotes = !inQuotes;
                 }
+                inQuotes = !inQuotes;
             } else if (char === ',' && !inQuotes) {
                 row.push(current.trim().replace(/^"|"$/g, ''));
                 current = '';
@@ -348,49 +219,41 @@ function parseCsv(csvText) {
         }
     }
 
-    console.log(`📊 Parsed ${rows.length} rows from CSV`);
     return rows;
 }
 
 function populateDropdowns(headers) {
-    const dropdownIds = ["personalColumn"];
+    const select = document.getElementById("personalColumn");
+    if (!select) {
+        console.error("Dropdown not found");
+        return;
+    }
 
-    dropdownIds.forEach(id => {
-        const select = document.getElementById(id);
-        if (!select) {
-            console.error(`❌ Dropdown with ID '${id}' not found in DOM`);
-            return;
-        }
+    select.innerHTML = "";
 
-        select.innerHTML = "";
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = "Select Column";
+    select.appendChild(defaultOpt);
 
-        const defaultOpt = document.createElement("option");
-        defaultOpt.value = "";
-        defaultOpt.textContent = "Select Column";
-        select.appendChild(defaultOpt);
-
-        headers.forEach(header => {
-            const option = document.createElement("option");
-            option.value = header;
-            option.textContent = header;
-            select.appendChild(option);
-        });
+    headers.forEach(header => {
+        const option = document.createElement("option");
+        option.value = header;
+        option.textContent = header;
+        select.appendChild(option);
     });
     
+    // Restore saved selection (if not already done)
     chrome.storage.local.get(['selectedPersonalColumn']).then(result => {
-        if (result.selectedPersonalColumn) {
-            const select = document.getElementById("personalColumn");
-            if (select) {
-                select.value = result.selectedPersonalColumn;
-                console.log(`✅ Restored column selection: ${result.selectedPersonalColumn}`);
-            }
+        if (result.selectedPersonalColumn && select.value !== result.selectedPersonalColumn) {
+            select.value = result.selectedPersonalColumn;
+            console.log(`Restored column: ${result.selectedPersonalColumn}`);
         }
     });
 }
 
 function checkIfRowAlreadyScraped(row, headers) {
     if (!row || !headers || !Array.isArray(row) || !Array.isArray(headers)) {
-        console.warn("⚠️ Invalid row or headers for scrape check:", { row: row?.length, headers: headers?.length });
         return false;
     }
 
@@ -404,251 +267,188 @@ function checkIfRowAlreadyScraped(row, headers) {
 
     for (const columnName of indicatorColumns) {
         const columnIndex = headers.indexOf(columnName);
-
         if (columnIndex !== -1 && columnIndex < row.length) {
             const cellValue = row[columnIndex];
-
-            if (cellValue &&
-                typeof cellValue === 'string' &&
+            if (cellValue && 
+                typeof cellValue === 'string' && 
                 cellValue.trim().length > 0 &&
-                cellValue.trim() !== "N/A" &&
-                cellValue.trim() !== "-" &&
-                cellValue.trim() !== "NULL" &&
-                cellValue.trim() !== "" &&
+                cellValue.trim() !== "N/A" && 
+                cellValue.trim() !== "-" && 
+                cellValue.trim() !== "NULL" && 
                 !cellValue.trim().startsWith("ERROR:") &&
                 !cellValue.trim().startsWith("Our services include") &&
-                !cellValue.trim().startsWith("Specialities -") &&
-                !cellValue.trim().startsWith("We use software") &&
-                !cellValue.trim().startsWith("Operating throughout")) {
-
-                console.log(`✅ Row already scraped - found data in ${columnName}: "${cellValue.substring(0, 50)}..."`);
+                !cellValue.trim().startsWith("Specialities -")) {
                 return true;
             }
         }
     }
-
     return false;
 }
 
 function extractLinkedInUrls() {
     if (!currentSheetData || currentSheetData.length < 2) {
-        console.error("❌ No sheet data available or insufficient rows");
+        console.error("No sheet data available");
         return [];
     }
 
     const personalColumn = document.getElementById("personalColumn").value;
     if (!personalColumn) {
-        console.error("❌ No personal column selected");
+        console.error("No personal column selected");
         return [];
     }
 
     const headers = currentSheetData[0];
     const columnIndex = headers.indexOf(personalColumn);
     if (columnIndex === -1) {
-        console.error("❌ Column not found in headers:", personalColumn);
-        console.log("Available headers:", headers);
+        console.error("Column not found in headers");
         return [];
     }
 
     let linkedinUrls = [];
-    let totalRows = 0;
-    let skippedRows = 0;
-    let invalidUrls = 0;
+    let totalRows = 0, skippedRows = 0, invalidUrls = 0;
 
     for (let i = 1; i < currentSheetData.length; i++) {
         const row = currentSheetData[i];
         totalRows++;
 
-        if (!row || row.length <= columnIndex) {
-            continue;
-        }
+        if (!row || row.length <= columnIndex) continue;
 
         const url = row[columnIndex];
-        if (!url || !url.trim()) {
-            continue;
-        }
+        if (!url || !url.trim()) continue;
 
         const cleanUrl = url.trim();
 
-        if (!cleanUrl.toLowerCase().includes('linkedin.com/in/')) {
-            invalidUrls++;
-            continue;
-        }
-
-        if (cleanUrl.toLowerCase().endsWith('linkedin.com/in/') ||
+        // Validate LinkedIn URL format
+        if (!cleanUrl.toLowerCase().includes('linkedin.com/in/') ||
+            cleanUrl.toLowerCase().endsWith('linkedin.com/in/') ||
             cleanUrl.toLowerCase().endsWith('linkedin.com/in') ||
-            cleanUrl.length < 30 ||
-            cleanUrl.includes('Our services include') ||
-            cleanUrl.includes('Specialities -') ||
-            cleanUrl.includes('We use software') ||
-            cleanUrl.includes('Operating throughout')) {
+            cleanUrl.length < 30) {
             invalidUrls++;
-            console.log(`⚠️ Invalid LinkedIn URL at row ${i}: "${cleanUrl.substring(0, 50)}..."`);
             continue;
         }
 
-        const hasExistingData = checkIfRowAlreadyScraped(row, headers);
-        if (hasExistingData) {
+        // Check if already scraped
+        if (checkIfRowAlreadyScraped(row, headers)) {
             skippedRows++;
-            console.log(`⏭️ Skipping row ${i} (${cleanUrl.substring(0, 50)}...) - already has data`);
             continue;
         }
 
         linkedinUrls.push(cleanUrl);
     }
 
-    console.log(`📊 Sheet analysis: ${totalRows} total, ${skippedRows} already scraped, ${invalidUrls} invalid URLs, ${linkedinUrls.length} to process`);
-
-    if (linkedinUrls.length === 0) {
-        console.warn("⚠️ No valid LinkedIn URLs found for processing");
-        if (invalidUrls > 0) {
-            console.log(`Found ${invalidUrls} invalid URLs - check if the correct column is selected`);
-        }
-    }
+    console.log(`Sheet analysis: ${totalRows} total, ${skippedRows} scraped, ${invalidUrls} invalid, ${linkedinUrls.length} to process`);
     return linkedinUrls;
 }
 
 function updateStatus(message, isError = false) {
     const status = document.querySelector(".status");
-    status.textContent = message;
-    status.style.color = isError ? "#d93025" : "#888";
-    console.log(`📊 Status: ${message}`);
+    if (status) {
+        status.textContent = message;
+        status.style.color = isError ? "#d93025" : "#888";
+    }
 }
 
-function updateStatusWithAutoPush(message, recordsSinceLastPush = 0, autoPushInterval = 10) {
-    const pushInfo = recordsSinceLastPush > 0 ?
-        ` (${recordsSinceLastPush}/${autoPushInterval} until auto-push)` : "";
+function updateStatusWithAutoPush(message, recordsSinceLastPush = 0, interval = 10) {
+    const pushInfo = recordsSinceLastPush > 0 ? 
+        ` (${recordsSinceLastPush}/${interval} until auto-push)` : "";
     updateStatus(message + pushInfo);
 }
 
-function updateButtonStates(state, preserveState = false) {
-    if (isUpdatingState) {
-        console.log("🔄 State update in progress, queuing button update");
-        setTimeout(() => updateButtonStates(state, preserveState), 100);
-        return;
-    }
-
-    isUpdatingState = true;
-
+function updateButtonStates(state) {
     const enrichBtn = document.getElementById("enrichBtn");
     const pauseBtn = document.getElementById("pauseBtn");
     const pushBtn = document.getElementById("pushBtn");
 
-    if (!preserveState) {
-        console.log(`🔄 State transition: ${currentScrapingState} → ${state}`);
-        currentScrapingState = state;
-    }
+    currentScrapingState = state;
 
-    try {
-        switch (currentScrapingState) {
-            case "scraping":
-                if (enrichBtn) {
-                    enrichBtn.disabled = true;
-                    enrichBtn.textContent = "Enriching...";
-                }
-                if (pauseBtn) {
-                    pauseBtn.disabled = false;
-                    pauseBtn.textContent = "Pause Scraping";
-                }
-                if (pushBtn) {
-                    pushBtn.disabled = true;
-                }
-                break;
+    switch (state) {
+        case "scraping":
+            if (enrichBtn) {
+                enrichBtn.disabled = true;
+                enrichBtn.textContent = "Enriching...";
+            }
+            if (pauseBtn) {
+                pauseBtn.disabled = false;
+                pauseBtn.textContent = "Pause Scraping";
+            }
+            if (pushBtn) pushBtn.disabled = true;
+            break;
 
-            case "paused":
-                if (enrichBtn) {
-                    enrichBtn.disabled = false;
-                    enrichBtn.textContent = "Resume Scraping";
-                }
-                if (pauseBtn) {
-                    pauseBtn.disabled = false;
-                    pauseBtn.textContent = "Resume Scraping";
-                }
-                if (pushBtn) {
-                    pushBtn.disabled = false;
-                }
-                break;
+        case "paused":
+            if (enrichBtn) {
+                enrichBtn.disabled = false;
+                enrichBtn.textContent = "Resume Scraping";
+            }
+            if (pauseBtn) {
+                pauseBtn.disabled = false;
+                pauseBtn.textContent = "Resume Scraping";
+            }
+            if (pushBtn) pushBtn.disabled = false;
+            break;
 
-            case "auto-paused":
-                if (enrichBtn) {
-                    enrichBtn.disabled = false;
-                    enrichBtn.textContent = "Resume Now";
-                }
-                if (pauseBtn) {
-                    pauseBtn.disabled = false;
-                    pauseBtn.textContent = "Cancel Auto-Pause";
-                }
-                if (pushBtn) {
-                    pushBtn.disabled = false;
-                }
-                break;
+        case "auto-paused":
+            if (enrichBtn) {
+                enrichBtn.disabled = false;
+                enrichBtn.textContent = "Resume Now";
+            }
+            if (pauseBtn) {
+                pauseBtn.disabled = false;
+                pauseBtn.textContent = "Cancel Auto-Pause";
+            }
+            if (pushBtn) pushBtn.disabled = false;
+            break;
 
-            case "completed":
-                if (enrichBtn) {
-                    enrichBtn.disabled = false;
-                    enrichBtn.textContent = "Enrich Data";
-                }
-                if (pauseBtn) {
-                    pauseBtn.disabled = true;
-                    pauseBtn.textContent = "Pause Scraping";
-                }
-                if (pushBtn) {
-                    pushBtn.disabled = false;
-                }
-                break;
+        case "completed":
+            if (enrichBtn) {
+                enrichBtn.disabled = false;
+                enrichBtn.textContent = "Enrich Data";
+            }
+            if (pauseBtn) {
+                pauseBtn.disabled = true;
+                pauseBtn.textContent = "Pause Scraping";
+            }
+            if (pushBtn) pushBtn.disabled = false;
+            break;
 
-            case "idle":
-            default:
-                if (enrichBtn) {
-                    enrichBtn.disabled = false;
-                    enrichBtn.textContent = "Enrich Data";
-                }
-                if (pauseBtn) {
-                    pauseBtn.disabled = true;
-                    pauseBtn.textContent = "Pause Scraping";
-                }
-                if (pushBtn) {
-                    pushBtn.disabled = true;
-                }
-                break;
-        }
-        
-        persistPopupState(); // NEW: Persist state after button update
-    } catch (error) {
-        console.error("❌ Error updating button states:", error);
-    } finally {
-        isUpdatingState = false;
+        case "idle":
+        default:
+            if (enrichBtn) {
+                enrichBtn.disabled = false;
+                enrichBtn.textContent = "Enrich Data";
+            }
+            if (pauseBtn) {
+                pauseBtn.disabled = true;
+                pauseBtn.textContent = "Pause Scraping";
+            }
+            if (pushBtn) pushBtn.disabled = true;
+            break;
     }
 }
 
-function addResult(profile) {
-    scrapedResults.push(profile);
-    updateResultsDisplay();
-    persistPopupState(); // NEW: Persist after adding result
-}
-
-function clearResults() {
-    scrapedResults = [];
-    updateResultsDisplay();
-    persistPopupState(); // NEW: Persist after clearing
+function updateResultsDisplay(count) {
+    const resultsSection = document.getElementById("resultsSection");
+    const resultsCounter = document.getElementById("resultsCounter");
+    
+    if (count > 0) {
+        if (resultsSection) resultsSection.classList.remove("hidden");
+        if (resultsCounter) resultsCounter.textContent = `Results: ${count}`;
+    } else {
+        if (resultsSection) resultsSection.classList.add("hidden");
+        if (resultsCounter) resultsCounter.textContent = "Results: 0";
+    }
 }
 
 function startAutoPauseCountdown(seconds) {
-    console.log(`⏱️ Starting auto-pause countdown: ${seconds} seconds`);
     stopAutoPauseCountdown();
 
-    autoPauseTimeRemaining = seconds;
-
+    let timeRemaining = seconds;
     autoPauseCountdown = setInterval(() => {
-        autoPauseTimeRemaining--;
-
-        const minutes = Math.floor(autoPauseTimeRemaining / 60);
-        const secs = autoPauseTimeRemaining % 60;
-
+        timeRemaining--;
+        const minutes = Math.floor(timeRemaining / 60);
+        const secs = timeRemaining % 60;
         updateStatus(`Auto-paused. Resuming in ${minutes}m ${secs}s... (Click "Resume Now" or "Cancel Auto-Pause")`);
 
-        if (autoPauseTimeRemaining <= 0) {
-            console.log("⏱️ Auto-pause countdown completed");
+        if (timeRemaining <= 0) {
             stopAutoPauseCountdown();
         }
     }, 1000);
@@ -656,20 +456,16 @@ function startAutoPauseCountdown(seconds) {
 
 function stopAutoPauseCountdown() {
     if (autoPauseCountdown) {
-        console.log("⏹️ Stopping auto-pause countdown");
         clearInterval(autoPauseCountdown);
         autoPauseCountdown = null;
-        autoPauseTimeRemaining = 0;
     }
 }
 
 async function downloadResults() {
     try {
-        const response = await chrome.runtime.sendMessage({
-            action: "getScrapingResults"
-        });
+        const response = await chrome.runtime.sendMessage({ action: "getScrapingResults" });
 
-        if (response.results && response.results.length > 0) {
+        if (response && response.results && response.results.length > 0) {
             const jsonData = JSON.stringify(response.results, null, 2);
             const blob = new Blob([jsonData], { type: "application/json" });
             const url = URL.createObjectURL(blob);
@@ -680,18 +476,27 @@ async function downloadResults() {
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-
             URL.revokeObjectURL(url);
         } else {
-            console.warn("⚠️ No results available for download");
-            alert("No results to download. Please scrape some profiles first.");
+            alert("No results to download.");
         }
     } catch (error) {
-        console.error("❌ Error downloading results:", error);
-        alert("Error downloading results. Please try again.");
+        console.error("Error downloading results:", error);
+        alert("Error downloading results.");
     }
 }
 
+async function clearResults() {
+    try {
+        await chrome.runtime.sendMessage({ action: "clearResults" });
+        updateResultsDisplay(0);
+        updateStatus("Results cleared");
+    } catch (error) {
+        console.error("Error clearing results:", error);
+    }
+}
+
+// Sheet URL change handler
 document.getElementById("sheetUrl")?.addEventListener("change", async (e) => {
     const url = e.target.value.trim();
     updateStatus("Loading...");
@@ -707,96 +512,74 @@ document.getElementById("sheetUrl")?.addEventListener("change", async (e) => {
     const sheetId = match ? match[1] : "";
     const gid = gidMatch ? gidMatch[1] : "0";
 
-    await chrome.storage.local.set({
-        sheetUrl: csvUrl,
-        sheetId: sheetId,
-        gid: gid
-    });
+    await chrome.storage.local.set({ sheetUrl: csvUrl, sheetId: sheetId, gid: gid });
 
     try {
         const res = await fetch(csvUrl);
         if (!res.ok) throw new Error(`Failed to fetch. Status: ${res.status}`);
 
         const csvText = await res.text();
-        const rows = parseCsv(csvText);
-        currentSheetData = rows;
+        currentSheetData = parseCsv(csvText);
 
-        if (rows.length > 0) {
-            const headers = rows[0];
-            populateDropdowns(headers);
-            updateStatus("Loaded ✅");
+        if (currentSheetData.length > 0) {
+            populateDropdowns(currentSheetData[0]);
+            updateStatus("Loaded");
             fetchSheetMetadata(sheetId, gid);
-            await persistPopupState(); // NEW: Persist after loading sheet
         } else {
             updateStatus("No data found", true);
-            console.warn("⚠️ CSV contained no rows");
             updateSheetInfo(null, null);
         }
     } catch (err) {
-        console.error("❌ Fetch/Parsing error:", err);
+        console.error("Fetch error:", err);
         updateStatus("Error loading", true);
         updateSheetInfo(null, null);
     }
 });
 
+// Column selection handler
 document.getElementById("personalColumn")?.addEventListener("change", async (e) => {
     const selectedColumn = e.target.value;
     if (selectedColumn) {
         await chrome.storage.local.set({ selectedPersonalColumn: selectedColumn });
-        console.log(`✅ Saved column selection: ${selectedColumn}`);
     }
 });
 
 function updateSheetInfo(sheetName, tabName) {
     const sheetNameEl = document.getElementById('sheetName');
     const tabNameEl = document.getElementById('tabName');
-
-    if (sheetNameEl) {
-        sheetNameEl.textContent = sheetName || '-';
-    }
-    if (tabNameEl) {
-        tabNameEl.textContent = tabName || '-';
-    }
+    if (sheetNameEl) sheetNameEl.textContent = sheetName || '-';
+    if (tabNameEl) tabNameEl.textContent = tabName || '-';
 }
 
 async function fetchSheetMetadata(sheetId, gid) {
     try {
-        const response = await chrome.runtime.sendMessage({
-            action: "getAccessToken"
-        });
-
+        const response = await chrome.runtime.sendMessage({ action: "getAccessToken" });
         if (!response || !response.token) {
-            console.warn("No access token available");
             updateSheetInfo('Google Sheet', 'Tab ' + gid);
             return;
         }
-
-        const token = response.token;
 
         const metadataResponse = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=properties.title,sheets.properties`,
             {
                 method: "GET",
                 headers: {
-                    Authorization: `Bearer ${token}`,
+                    Authorization: `Bearer ${response.token}`,
                     "Content-Type": "application/json"
                 }
             }
         );
 
-        if (!metadataResponse.ok) {
-            throw new Error(`Failed to fetch metadata: ${metadataResponse.status}`);
-        }
+        if (!metadataResponse.ok) throw new Error("Failed to fetch metadata");
 
         const data = await metadataResponse.json();
         const sheetTitle = data.properties.title;
-        const targetSheet = data.sheets?.find(
-            sheet => sheet.properties.sheetId.toString() === gid.toString()
+        const targetSheet = data.sheets?.find(sheet => 
+            sheet.properties.sheetId.toString() === gid.toString()
         );
         const tabTitle = targetSheet?.properties?.title || 'Sheet1';
 
         updateSheetInfo(sheetTitle, tabTitle);
-
     } catch (error) {
         console.warn("Could not fetch sheet metadata:", error);
         updateSheetInfo('Google Sheet', 'Tab ' + gid);
@@ -812,23 +595,25 @@ async function handleEnrichButton() {
 
     if (currentDailyScrapeCount >= maxScrapePerDay) {
         updateStatus(`Daily limit of ${maxScrapePerDay} profiles reached`, true);
-        alert(`You've reached your daily scraping limit of ${maxScrapePerDay} profiles. The limit will reset tomorrow.`);
+        alert(`Daily scraping limit reached. Resets tomorrow.`);
         return;
     }
 
-    if (isUpdatingState) {
-        console.log("🔄 State update in progress, ignoring enrich button click");
+    // Always check background state first
+    const statusResponse = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
+    
+    if (!statusResponse) {
+        updateStatus("Could not connect to background script", true);
         return;
     }
 
-    if (currentScrapingState === "paused" || currentScrapingState === "auto-paused") {
+    // If background has active session (paused/auto-paused), attempt to resume
+    if (statusResponse.status === "paused" || statusResponse.status === "auto-paused") {
         updateStatus("Resuming scraping...");
-
+        
         try {
             let response;
-
-            if (currentScrapingState === "auto-paused") {
-                console.log("🔄 Cancelling auto-pause and resuming...");
+            if (statusResponse.status === "auto-paused") {
                 response = await chrome.runtime.sendMessage({ action: "cancelAutoPause" });
                 stopAutoPauseCountdown();
             } else {
@@ -837,18 +622,30 @@ async function handleEnrichButton() {
 
             if (response && (response.status === "resumed" || response.status === "cancelled")) {
                 updateButtonStates("scraping");
-                scheduleStateVerification(1000);
+            } else if (response && response.status === "session_invalid") {
+                // Sheet changed during pause - notify user and start fresh
+                updateStatus("Sheet changed since pause. Starting fresh scraping...", false);
+                alert("The sheet URL was changed while scraping was paused. Starting a new scraping session with the current sheet.");
+                
+                // Force fresh start by continuing to the refresh logic below
+                // (don't return here)
             } else {
                 updateStatus("Error resuming scraping", true);
-                console.error("❌ Resume response:", response);
+                return;
+            }
+            
+            // If resumed successfully, exit
+            if (response && (response.status === "resumed" || response.status === "cancelled")) {
+                return;
             }
         } catch (error) {
-            console.error("❌ Error resuming scraping:", error);
+            console.error("Error resuming:", error);
             updateStatus("Error resuming scraping", true);
+            return;
         }
-        return;
     }
 
+    // Fresh start: always refresh sheet data to ensure we have latest
     updateStatus("Refreshing sheet data...");
     const refreshed = await refreshSheetData();
     if (!refreshed) {
@@ -870,118 +667,87 @@ async function handleEnrichButton() {
         }
 
         const currentTab = tabs[0];
-        updateStatus(`Starting scraping for ${urls.length} profiles...`);
+        
+        // Validate it's a valid tab for scraping
+        if (!currentTab.url || currentTab.url.startsWith('chrome://') || currentTab.url.startsWith('edge://')) {
+            updateStatus("Cannot use this tab. Please open any website first.", true);
+            return;
+        }
 
+        updateStatus(`Starting scraping for ${urls.length} profiles...`);
         updateButtonStates("scraping");
 
-        const messagePromise = chrome.runtime.sendMessage({
+        const response = await chrome.runtime.sendMessage({
             action: "startScraping",
             urls: urls,
             tabId: currentTab.id
         });
 
-        const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Message timeout')), 30000)
-        );
-
-        let response;
-        try {
-            response = await Promise.race([messagePromise, timeoutPromise]);
-        } catch (timeoutError) {
-            console.warn("⚠️ Message timeout, verifying actual state...");
-
-            await new Promise(resolve => setTimeout(resolve, 2000));
-
-            try {
-                const statusResponse = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
-                if (statusResponse && statusResponse.status === "scraping") {
-                    console.log("✅ Scraping actually started despite timeout");
-                    updateStatus(`Scraping ${urls.length} profiles... (Started successfully)`);
-                    return;
-                }
-            } catch (statusError) {
-                console.error("❌ Could not verify status after timeout:", statusError);
-            }
-
-            updateButtonStates("idle");
-            throw timeoutError;
-        }
-
         if (response && response.status === "started") {
             updateStatus(`Scraping ${urls.length} profiles...`);
-            updateButtonStates("scraping");
         } else if (response && response.status === "already_running") {
             updateStatus("Scraping already in progress", false);
-        } else if (response && response.status === "processing") {
-            updateStatus("Processing previous request, please wait...", false);
         } else {
-            console.error("❌ Unexpected response:", response);
-            updateStatus(`Error: ${response?.message || "Failed to start scraping"}`, true);
+            updateStatus(`Error: ${response?.message || "Failed to start"}`, true);
+            updateButtonStates("idle");
         }
     } catch (error) {
-        console.error("❌ Error in enrich button handler:", error);
-        if (error.message === 'Message timeout') {
-            updateStatus("Request timed out - background script may be busy", true);
-            scheduleStateVerification(2000);
-        } else if (error.message.includes('message port closed')) {
-            updateStatus("Connection lost - please try again", true);
-        } else {
-            updateStatus("Error starting scraping", true);
-        }
+        console.error("Error starting scraping:", error);
+        updateStatus("Error starting scraping", true);
+        updateButtonStates("idle");
     }
 }
 
 async function handlePauseButton() {
     const pauseBtn = document.getElementById("pauseBtn");
     const currentText = pauseBtn?.textContent;
-    console.log(`🔘 Pause button clicked: ${currentText}`);
-
-    if (isUpdatingState) {
-        console.log("🔄 State update in progress, ignoring pause button click");
-        return;
-    }
 
     try {
         if (currentText === "Pause Scraping") {
             updateStatus("Pausing scraping...");
             const response = await chrome.runtime.sendMessage({ action: "pauseScraping" });
-
+            
             if (response && response.status === "paused") {
                 updateStatus("Scraping paused");
                 updateButtonStates("paused");
             } else {
-                updateStatus("Error pausing scraping", true);
+                console.error("Pause response:", response);
+                updateStatus("Error pausing", true);
             }
         }
         else if (currentText === "Resume Scraping") {
             updateStatus("Resuming scraping...");
-
             const response = await chrome.runtime.sendMessage({ action: "resumeScraping" });
-
+            
+            console.log("Resume response:", response);
+            
             if (response && response.status === "resumed") {
                 updateButtonStates("scraping");
-                scheduleStateVerification(1000);
+                updateStatus("Scraping resumed");
+            } else if (response && response.status === "session_invalid") {
+                updateStatus("Session expired. Please start fresh.", true);
+                alert(response.message || "Session expired. Please refresh the sheet and start a new scraping session.");
+                updateButtonStates("idle");
             } else {
-                updateStatus("Error resuming scraping", true);
+                console.error("Resume failed:", response);
+                updateStatus(response?.message || "Error resuming", true);
             }
         }
         else if (currentText === "Cancel Auto-Pause") {
-            console.log("🚫 Cancelling auto-pause...");
-
             const response = await chrome.runtime.sendMessage({ action: "cancelAutoPause" });
-
+            
             if (response && response.status === "cancelled") {
                 stopAutoPauseCountdown();
                 updateStatus("Auto-pause cancelled, resuming...");
                 updateButtonStates("scraping");
-                scheduleStateVerification(1000);
             } else {
+                console.error("Cancel response:", response);
                 updateStatus("Could not cancel auto-pause", true);
             }
         }
     } catch (error) {
-        console.error("❌ Error in pause button handler:", error);
-        updateStatus("Error with pause/resume operation", true);
+        console.error("Error in pause button handler:", error);
+        updateStatus("Error with pause/resume", true);
     }
 }
 
@@ -991,19 +757,15 @@ async function handlePushButton() {
 
     try {
         const response = await chrome.runtime.sendMessage({ action: "pushToSheets" });
-
+        
         if (response && response.success === true) {
             updateStatus("Data pushed successfully!");
-            if (previousState === "paused") {
-                updateButtonStates("paused");
-            } else if (previousState === "completed") {
-                updateButtonStates("completed");
-            }
+            updateButtonStates(previousState === "paused" ? "paused" : "completed");
         } else {
             updateStatus(`Push failed: ${response?.error || "Unknown error"}`, true);
         }
     } catch (error) {
-        console.error("❌ Push request failed:", error);
+        console.error("Push failed:", error);
         updateStatus(`Error: ${error.message}`, true);
     }
 }
@@ -1012,7 +774,7 @@ function updateScrapeLimitDisplay() {
     const scrapeLimitEl = document.getElementById('scrapeLimit');
     if (scrapeLimitEl) {
         scrapeLimitEl.textContent = `${currentDailyScrapeCount}/${maxScrapePerDay}`;
-
+        
         if (currentDailyScrapeCount >= maxScrapePerDay) {
             scrapeLimitEl.style.color = '#d93025';
         } else if (currentDailyScrapeCount >= maxScrapePerDay * 0.8) {
@@ -1023,88 +785,112 @@ function updateScrapeLimitDisplay() {
     }
 }
 
+// Initialize on DOM load
 document.addEventListener('DOMContentLoaded', async () => {
-    console.log("🚀 Popup DOM loaded, initializing...");
+    console.log("Popup initializing...");
 
-    // NEW: Restore popup state first
-    await restorePopupState();
+    // Sync state from background (single source of truth)
+    const synced = await syncStateFromBackground();
+    if (!synced) {
+        updateStatus("Could not connect to background script", true);
+    }
 
+    // Start periodic state sync (every 5 seconds when visible)
+    syncInterval = setInterval(async () => {
+        if (document.visibilityState === 'visible') {
+            await syncStateFromBackground();
+        }
+    }, 5000);
+
+    // Restore sheet URL and data
+    const stored = await chrome.storage.local.get(['sheetUrl', 'sheetId', 'gid', 'selectedPersonalColumn']);
+    if (stored.sheetUrl && stored.sheetId && stored.gid) {
+        const sheetUrlInput = document.getElementById("sheetUrl");
+        if (sheetUrlInput) {
+            const originalUrl = `https://docs.google.com/spreadsheets/d/${stored.sheetId}/edit#gid=${stored.gid}`;
+            sheetUrlInput.value = originalUrl;
+            
+            // Fetch sheet metadata for display
+            fetchSheetMetadata(stored.sheetId, stored.gid);
+            
+            // Load sheet data to populate dropdown
+            try {
+                const csvUrl = `https://docs.google.com/spreadsheets/d/${stored.sheetId}/export?format=csv&gid=${stored.gid}`;
+                const res = await fetch(csvUrl);
+                if (res.ok) {
+                    const csvText = await res.text();
+                    currentSheetData = parseCsv(csvText);
+                    
+                    if (currentSheetData.length > 0) {
+                        populateDropdowns(currentSheetData[0]);
+                        
+                        // Restore column selection after dropdown is populated
+                        if (stored.selectedPersonalColumn) {
+                            const select = document.getElementById("personalColumn");
+                            if (select) {
+                                select.value = stored.selectedPersonalColumn;
+                                console.log(`Restored column selection: ${stored.selectedPersonalColumn}`);
+                            }
+                        }
+                    }
+                }
+            } catch (error) {
+                console.warn("Could not load sheet data on startup:", error);
+            }
+        }
+    }
+
+    // Initialize daily limits
     chrome.storage.local.get(['dailyScrapeCount', 'lastScrapeDate', 'maxScrapePerDay'], (result) => {
         const today = new Date().toDateString();
-
+        
         if (result.lastScrapeDate === today) {
             currentDailyScrapeCount = result.dailyScrapeCount || 0;
         } else {
             currentDailyScrapeCount = 0;
-            chrome.storage.local.set({
-                dailyScrapeCount: 0,
-                lastScrapeDate: today
-            });
+            chrome.storage.local.set({ dailyScrapeCount: 0, lastScrapeDate: today });
         }
-
+        
         maxScrapePerDay = result.maxScrapePerDay || 100;
-        document.getElementById('maxScrapePerDay').value = maxScrapePerDay;
+        const input = document.getElementById('maxScrapePerDay');
+        if (input) input.value = maxScrapePerDay;
         updateScrapeLimitDisplay();
     });
 
+    // Max scrape limit input handler
     const maxScrapeInput = document.getElementById('maxScrapePerDay');
     if (maxScrapeInput) {
         maxScrapeInput.addEventListener('change', async (e) => {
-            let value = parseInt(e.target.value) || 100;
-            if (value > 100) value = 100;
-            if (value < 1) value = 1;
-
+            let value = Math.min(100, Math.max(1, parseInt(e.target.value) || 100));
             maxScrapePerDay = value;
             e.target.value = value;
-
             await chrome.storage.local.set({ maxScrapePerDay: value });
-            await chrome.runtime.sendMessage({
-                action: "setMaxScrapePerDay",
-                maxLimit: value
-            });
+            await chrome.runtime.sendMessage({ action: "setMaxScrapePerDay", maxLimit: value });
         });
     }
 
-    setTimeout(() => verifyScrapeState(), 1000);
+    // Button event listeners
+    document.getElementById("enrichBtn")?.addEventListener("click", handleEnrichButton);
+    document.getElementById("pauseBtn")?.addEventListener("click", handlePauseButton);
+    document.getElementById("pushBtn")?.addEventListener("click", handlePushButton);
+    document.getElementById("downloadBtn")?.addEventListener("click", downloadResults);
+    document.getElementById("clearBtn")?.addEventListener("click", clearResults);
 
-    const enrichBtn = document.getElementById("enrichBtn");
-    if (enrichBtn) {
-        enrichBtn.addEventListener("click", handleEnrichButton);
-    }
-
-    const pauseBtn = document.getElementById("pauseBtn");
-    if (pauseBtn) {
-        pauseBtn.addEventListener("click", handlePauseButton);
-    }
-
-    const pushBtn = document.getElementById("pushBtn");
-    if (pushBtn) {
-        pushBtn.addEventListener("click", handlePushButton);
-    }
-
-    const downloadBtn = document.getElementById("downloadBtn");
-    if (downloadBtn) {
-        downloadBtn.addEventListener("click", downloadResults);
-    }
-
-    const clearBtn = document.getElementById("clearBtn");
-    if (clearBtn) {
-        clearBtn.addEventListener("click", clearResults);
-    }
-
+    // Auto-push interval selector
     const autoPushSelect = document.getElementById("autoPushInterval");
     if (autoPushSelect) {
         autoPushSelect.addEventListener("change", async (e) => {
             const interval = parseInt(e.target.value);
-            try {
-                await chrome.runtime.sendMessage({
-                    action: "setAutoPushInterval",
-                    interval: interval
-                });
-                updateStatus(`Auto-push set to every ${interval} records`);
-            } catch (error) {
-                console.error("❌ Error setting auto-push interval:", error);
-            }
+            await chrome.runtime.sendMessage({ action: "setAutoPushInterval", interval: interval });
+            updateStatus(`Auto-push set to every ${interval} records`);
         });
     }
+});
+
+// Cleanup on unload
+window.addEventListener('unload', () => {
+    if (syncInterval) {
+        clearInterval(syncInterval);
+    }
+    stopAutoPauseCountdown();
 });
