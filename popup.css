@@ -434,6 +434,25 @@ select:hover {
   gap: 12px;
 }
 
+.button-group .danger {
+  background: #fff;
+  color: #d93025;
+  border: 1px solid #d93025;
+}
+
+.button-group .danger:hover:not(:disabled) {
+  background: #d93025;
+  color: #fff;
+}
+
+.button-group .danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: #f8f9fa;
+  color: #d93025;
+  border-color: #e8e8e8;
+}
+
 button {
   padding: 14px 18px;
   border-radius: 8px;
@@ -563,6 +582,211 @@ button:disabled:hover {
   color: #744210;
   line-height: 1.4;
 }
+
+/* Reset Modal Styles */
+.modal {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal.hidden {
+  display: none;
+}
+
+.modal-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(2px);
+}
+
+.modal-content {
+  position: relative;
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+  width: 90%;
+  max-width: 380px;
+  animation: modalSlideIn 0.3s ease;
+  z-index: 1001;
+}
+
+@keyframes modalSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-20px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-header {
+  padding: 20px 20px 16px;
+  border-bottom: 2px solid #f1f3f4;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.modal-icon {
+  font-size: 24px;
+  animation: warningPulse 2s ease-in-out infinite;
+}
+
+@keyframes warningPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.1); }
+}
+
+.modal-header h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: #1a202c;
+}
+
+.modal-body {
+  padding: 20px;
+  color: #4a5568;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.modal-list {
+  margin: 12px 0;
+  padding-left: 20px;
+  color: #2d3748;
+}
+
+.modal-list li {
+  margin: 8px 0;
+}
+
+.modal-note {
+  margin-top: 16px;
+  padding: 10px 12px;
+  background: #e6fffa;
+  border-left: 3px solid #38b2ac;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #234e52;
+  font-weight: 500;
+}
+
+.unpushed-warning {
+  margin-top: 16px;
+  padding: 12px;
+  background: #fff3cd;
+  border-left: 3px solid #ffc107;
+  border-radius: 6px;
+  color: #856404;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.unpushed-warning.hidden {
+  display: none;
+}
+
+.unpushed-warning strong {
+  color: #664d03;
+  display: block;
+  margin-bottom: 4px;
+}
+
+.modal-footer {
+  padding: 16px 20px;
+  border-top: 2px solid #f1f3f4;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  background: #fafafa;
+  border-radius: 0 0 12px 12px;
+}
+
+.modal-footer .secondary,
+.modal-footer .danger {
+  padding: 10px 20px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border: none;
+}
+
+.modal-footer .secondary {
+  background: white;
+  color: #4a5568;
+  border: 2px solid #e2e8f0;
+}
+
+.modal-footer .secondary:hover {
+  background: #f7fafc;
+  border-color: #cbd5e0;
+}
+
+.modal-footer .danger {
+  background: #d93025;
+  color: white;
+}
+
+.modal-footer .danger:hover {
+  background: #c5221f;
+  box-shadow: 0 2px 8px rgba(217, 48, 37, 0.4);
+  transform: translateY(-1px);
+}
+
+/* -------------------------------------------- */
+
+.tip-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: linear-gradient(135deg, #fff9e6 0%, #fff3cd 100%);
+  border-left: 4px solid #ffc107;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #856404;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+  transition: all 0.3s ease;
+}
+
+.tip-box:hover {
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+  transform: translateY(-1px);
+}
+
+.tip-icon {
+  margin-right: 8px;
+  font-size: 16px;
+  display: inline-block;
+  animation: rotate 2s linear infinite;
+}
+
+@keyframes rotate {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-5deg); }
+  75% { transform: rotate(5deg); }
+}
+
+.tip-box strong {
+  color: #664d03;
+  font-weight: 600;
+}
+
+/* -------------------------------------------- */
 
 /* Hover effects for interactive elements */
 input[type="text"]:hover {

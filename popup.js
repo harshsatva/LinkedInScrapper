@@ -9,30 +9,30 @@ let syncInterval = null;
 async function syncStateFromBackground() {
     try {
         const statusResponse = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
-        
+
         if (!statusResponse) {
             console.error("Failed to get status from background");
             return false;
         }
 
         currentScrapingState = statusResponse.status;
-        
+
         // Update UI based on background's state
         updateButtonStates(currentScrapingState);
-        
+
         // Get actual results for display
         const resultsResponse = await chrome.runtime.sendMessage({ action: "getScrapingResults" });
         if (resultsResponse && resultsResponse.results) {
             updateResultsDisplay(resultsResponse.results.length);
         }
-        
+
         // Handle auto-pause countdown
         if (statusResponse.isInAutoPause && statusResponse.autoPauseTimeRemaining > 0) {
             startAutoPauseCountdown(statusResponse.autoPauseTimeRemaining);
         } else {
             stopAutoPauseCountdown();
         }
-        
+
         console.log(`Synced from background: ${currentScrapingState}`);
         return true;
     } catch (error) {
@@ -56,7 +56,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
             case "autoPauseEnded":
                 stopAutoPauseCountdown();
-                updateStatus(message.naturalResume ? 
+                updateStatus(message.naturalResume ?
                     `Auto-pause completed. Resuming at ${message.currentIndex}/${message.total}...` :
                     `Auto-pause cancelled. Resuming at ${message.currentIndex}/${message.total}...`);
                 updateButtonStates("scraping");
@@ -97,15 +97,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
             case "autoPushError":
                 console.error("Auto-push error:", message.error);
-                updateStatus(message.isFinalPush ? 
-                    `Final auto-push failed: ${message.error}` : 
+                updateStatus(message.isFinalPush ?
+                    `Final auto-push failed: ${message.error}` :
                     `Auto-push failed: ${message.error}`, true);
                 break;
 
             case "pushCompleted":
                 updateStatus("Data pushed to sheets successfully! ✅ Refresh your sheet to see updates.");
                 updateButtonStates(message.preservedState || "completed");
-                
+
                 // Show helpful notification
                 if (message.resultCount > 0) {
                     setTimeout(() => {
@@ -166,7 +166,7 @@ function getCsvUrl(sheetUrl) {
     try {
         const match = sheetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
         const gidMatch = sheetUrl.match(/gid=(\d+)/);
-        
+
         if (!match) {
             console.error("Could not extract Sheet ID from URL");
             return null;
@@ -242,7 +242,7 @@ function populateDropdowns(headers) {
         option.textContent = header;
         select.appendChild(option);
     });
-    
+
     // Restore saved selection (if not already done)
     chrome.storage.local.get(['selectedPersonalColumn']).then(result => {
         if (result.selectedPersonalColumn && select.value !== result.selectedPersonalColumn) {
@@ -269,12 +269,12 @@ function checkIfRowAlreadyScraped(row, headers) {
         const columnIndex = headers.indexOf(columnName);
         if (columnIndex !== -1 && columnIndex < row.length) {
             const cellValue = row[columnIndex];
-            if (cellValue && 
-                typeof cellValue === 'string' && 
+            if (cellValue &&
+                typeof cellValue === 'string' &&
                 cellValue.trim().length > 0 &&
-                cellValue.trim() !== "N/A" && 
-                cellValue.trim() !== "-" && 
-                cellValue.trim() !== "NULL" && 
+                cellValue.trim() !== "N/A" &&
+                cellValue.trim() !== "-" &&
+                cellValue.trim() !== "NULL" &&
                 !cellValue.trim().startsWith("ERROR:") &&
                 !cellValue.trim().startsWith("Our services include") &&
                 !cellValue.trim().startsWith("Specialities -")) {
@@ -349,7 +349,7 @@ function updateStatus(message, isError = false) {
 }
 
 function updateStatusWithAutoPush(message, recordsSinceLastPush = 0, interval = 10) {
-    const pushInfo = recordsSinceLastPush > 0 ? 
+    const pushInfo = recordsSinceLastPush > 0 ?
         ` (${recordsSinceLastPush}/${interval} until auto-push)` : "";
     updateStatus(message + pushInfo);
 }
@@ -358,6 +358,7 @@ function updateButtonStates(state) {
     const enrichBtn = document.getElementById("enrichBtn");
     const pauseBtn = document.getElementById("pauseBtn");
     const pushBtn = document.getElementById("pushBtn");
+    const resetBtn = document.getElementById("resetBtn");
 
     currentScrapingState = state;
 
@@ -372,6 +373,7 @@ function updateButtonStates(state) {
                 pauseBtn.textContent = "Pause Scraping";
             }
             if (pushBtn) pushBtn.disabled = true;
+            if (resetBtn) resetBtn.disabled = true;
             break;
 
         case "paused":
@@ -384,6 +386,7 @@ function updateButtonStates(state) {
                 pauseBtn.textContent = "Resume Scraping";
             }
             if (pushBtn) pushBtn.disabled = false;
+            if (resetBtn) resetBtn.disabled = false;
             break;
 
         case "auto-paused":
@@ -396,6 +399,7 @@ function updateButtonStates(state) {
                 pauseBtn.textContent = "Cancel Auto-Pause";
             }
             if (pushBtn) pushBtn.disabled = false;
+            if (resetBtn) resetBtn.disabled = false;
             break;
 
         case "completed":
@@ -408,6 +412,7 @@ function updateButtonStates(state) {
                 pauseBtn.textContent = "Pause Scraping";
             }
             if (pushBtn) pushBtn.disabled = false;
+            if (resetBtn) resetBtn.disabled = false;
             break;
 
         case "idle":
@@ -421,6 +426,7 @@ function updateButtonStates(state) {
                 pauseBtn.textContent = "Pause Scraping";
             }
             if (pushBtn) pushBtn.disabled = true;
+            if (resetBtn) resetBtn.disabled = false;
             break;
     }
 }
@@ -428,7 +434,7 @@ function updateButtonStates(state) {
 function updateResultsDisplay(count) {
     const resultsSection = document.getElementById("resultsSection");
     const resultsCounter = document.getElementById("resultsCounter");
-    
+
     if (count > 0) {
         if (resultsSection) resultsSection.classList.remove("hidden");
         if (resultsCounter) resultsCounter.textContent = `Results: ${count}`;
@@ -574,7 +580,7 @@ async function fetchSheetMetadata(sheetId, gid) {
 
         const data = await metadataResponse.json();
         const sheetTitle = data.properties.title;
-        const targetSheet = data.sheets?.find(sheet => 
+        const targetSheet = data.sheets?.find(sheet =>
             sheet.properties.sheetId.toString() === gid.toString()
         );
         const tabTitle = targetSheet?.properties?.title || 'Sheet1';
@@ -601,7 +607,7 @@ async function handleEnrichButton() {
 
     // Always check background state first
     const statusResponse = await chrome.runtime.sendMessage({ action: "getScrapeStatus" });
-    
+
     if (!statusResponse) {
         updateStatus("Could not connect to background script", true);
         return;
@@ -610,7 +616,7 @@ async function handleEnrichButton() {
     // If background has active session (paused/auto-paused), attempt to resume
     if (statusResponse.status === "paused" || statusResponse.status === "auto-paused") {
         updateStatus("Resuming scraping...");
-        
+
         try {
             let response;
             if (statusResponse.status === "auto-paused") {
@@ -626,14 +632,14 @@ async function handleEnrichButton() {
                 // Sheet changed during pause - notify user and start fresh
                 updateStatus("Sheet changed since pause. Starting fresh scraping...", false);
                 alert("The sheet URL was changed while scraping was paused. Starting a new scraping session with the current sheet.");
-                
+
                 // Force fresh start by continuing to the refresh logic below
                 // (don't return here)
             } else {
                 updateStatus("Error resuming scraping", true);
                 return;
             }
-            
+
             // If resumed successfully, exit
             if (response && (response.status === "resumed" || response.status === "cancelled")) {
                 return;
@@ -667,7 +673,7 @@ async function handleEnrichButton() {
         }
 
         const currentTab = tabs[0];
-        
+
         // Validate it's a valid tab for scraping
         if (!currentTab.url || currentTab.url.startsWith('chrome://') || currentTab.url.startsWith('edge://')) {
             updateStatus("Cannot use this tab. Please open any website first.", true);
@@ -706,7 +712,7 @@ async function handlePauseButton() {
         if (currentText === "Pause Scraping") {
             updateStatus("Pausing scraping...");
             const response = await chrome.runtime.sendMessage({ action: "pauseScraping" });
-            
+
             if (response && response.status === "paused") {
                 updateStatus("Scraping paused");
                 updateButtonStates("paused");
@@ -718,9 +724,9 @@ async function handlePauseButton() {
         else if (currentText === "Resume Scraping") {
             updateStatus("Resuming scraping...");
             const response = await chrome.runtime.sendMessage({ action: "resumeScraping" });
-            
+
             console.log("Resume response:", response);
-            
+
             if (response && response.status === "resumed") {
                 updateButtonStates("scraping");
                 updateStatus("Scraping resumed");
@@ -735,7 +741,7 @@ async function handlePauseButton() {
         }
         else if (currentText === "Cancel Auto-Pause") {
             const response = await chrome.runtime.sendMessage({ action: "cancelAutoPause" });
-            
+
             if (response && response.status === "cancelled") {
                 stopAutoPauseCountdown();
                 updateStatus("Auto-pause cancelled, resuming...");
@@ -757,7 +763,7 @@ async function handlePushButton() {
 
     try {
         const response = await chrome.runtime.sendMessage({ action: "pushToSheets" });
-        
+
         if (response && response.success === true) {
             updateStatus("Data pushed successfully!");
             updateButtonStates(previousState === "paused" ? "paused" : "completed");
@@ -774,7 +780,7 @@ function updateScrapeLimitDisplay() {
     const scrapeLimitEl = document.getElementById('scrapeLimit');
     if (scrapeLimitEl) {
         scrapeLimitEl.textContent = `${currentDailyScrapeCount}/${maxScrapePerDay}`;
-        
+
         if (currentDailyScrapeCount >= maxScrapePerDay) {
             scrapeLimitEl.style.color = '#d93025';
         } else if (currentDailyScrapeCount >= maxScrapePerDay * 0.8) {
@@ -783,6 +789,27 @@ function updateScrapeLimitDisplay() {
             scrapeLimitEl.style.color = '#888';
         }
     }
+}
+
+async function handleResetButton() {
+    // Get unpushed count
+    const response = await chrome.runtime.sendMessage({ action: "getScrapingResults" });
+    const unpushedCount = response.results ?
+        response.results.length - (response.lastPushIndex || 0) : 0;
+
+    // Show modal
+    const modal = document.getElementById('resetModal');
+    const unpushedWarning = document.getElementById('unpushedWarning');
+    const unpushedCountEl = document.getElementById('unpushedCount');
+
+    if (unpushedCount > 0) {
+        unpushedWarning.classList.remove('hidden');
+        unpushedCountEl.textContent = unpushedCount;
+    } else {
+        unpushedWarning.classList.add('hidden');
+    }
+
+    modal.classList.remove('hidden');
 }
 
 // Initialize on DOM load
@@ -809,10 +836,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (sheetUrlInput) {
             const originalUrl = `https://docs.google.com/spreadsheets/d/${stored.sheetId}/edit#gid=${stored.gid}`;
             sheetUrlInput.value = originalUrl;
-            
+
             // Fetch sheet metadata for display
             fetchSheetMetadata(stored.sheetId, stored.gid);
-            
+
             // Load sheet data to populate dropdown
             try {
                 const csvUrl = `https://docs.google.com/spreadsheets/d/${stored.sheetId}/export?format=csv&gid=${stored.gid}`;
@@ -820,10 +847,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (res.ok) {
                     const csvText = await res.text();
                     currentSheetData = parseCsv(csvText);
-                    
+
                     if (currentSheetData.length > 0) {
                         populateDropdowns(currentSheetData[0]);
-                        
+
                         // Restore column selection after dropdown is populated
                         if (stored.selectedPersonalColumn) {
                             const select = document.getElementById("personalColumn");
@@ -843,14 +870,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Initialize daily limits
     chrome.storage.local.get(['dailyScrapeCount', 'lastScrapeDate', 'maxScrapePerDay'], (result) => {
         const today = new Date().toDateString();
-        
+
         if (result.lastScrapeDate === today) {
             currentDailyScrapeCount = result.dailyScrapeCount || 0;
         } else {
             currentDailyScrapeCount = 0;
             chrome.storage.local.set({ dailyScrapeCount: 0, lastScrapeDate: today });
         }
-        
+
         maxScrapePerDay = result.maxScrapePerDay || 100;
         const input = document.getElementById('maxScrapePerDay');
         if (input) input.value = maxScrapePerDay;
@@ -875,7 +902,37 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById("pushBtn")?.addEventListener("click", handlePushButton);
     document.getElementById("downloadBtn")?.addEventListener("click", downloadResults);
     document.getElementById("clearBtn")?.addEventListener("click", clearResults);
+    document.getElementById("resetBtn")?.addEventListener("click", handleResetButton);
 
+    // Modal confirm button
+    document.getElementById('confirmReset')?.addEventListener('click', async () => {
+        const modal = document.getElementById('resetModal');
+        modal.classList.add('hidden');
+
+        // Actual reset logic
+        await chrome.runtime.sendMessage({ action: "resetSession" });
+        await chrome.storage.local.remove([
+            'scrapedResults',
+            'lastPushIndex',
+            'resultsTimestamp',
+            'backgroundState',
+            'autoPauseState'
+        ]);
+
+        updateStatus("Session reset. Ready to start fresh.");
+        updateButtonStates("idle");
+        updateResultsDisplay(0);
+    });
+
+    // Modal cancel button
+    document.getElementById('cancelReset')?.addEventListener('click', () => {
+        document.getElementById('resetModal').classList.add('hidden');
+    });
+
+    // Close modal on overlay click
+    document.querySelector('.modal-overlay')?.addEventListener('click', () => {
+        document.getElementById('resetModal').classList.add('hidden');
+    });
     // Auto-push interval selector
     const autoPushSelect = document.getElementById("autoPushInterval");
     if (autoPushSelect) {

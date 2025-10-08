@@ -12,7 +12,7 @@
     <div class="header">
       <h2>
         <span class="icon">💼</span>
-        LinkedIn Enrichment V2
+        LinkedIn Enrichment V3
       </h2>
     </div>
 
@@ -100,6 +100,10 @@
           <span class="btn-icon">📤</span>
           Push to Sheets
         </button>
+        <button id="resetBtn" class="danger" disabled>
+          <span class="btn-icon">🔄</span>
+          Reset Session
+        </button>
         <button id="enrichBtn" class="primary">
           <span class="btn-icon">✨</span>
           Enrich Data
@@ -120,10 +124,38 @@
           <li>Use "Pause" to pause, "Resume" to continue</li>
           <li>"Push to Sheets" for manual save</li>
         </ol>
+        <div class="tip-box">
+          <span class="tip-icon">🔄</span>
+          <strong>Switching Sheets?</strong> Always click "Reset Session" first to clear previous data.
+        </div>
       </div>
-    </div>
-
-    <script src="popup.js"></script>
+      <!-- Add this modal structure -->
+      <div id="resetModal" class="modal hidden">
+        <div class="modal-overlay"></div>
+        <div class="modal-content">
+          <div class="modal-header">
+            <span class="modal-icon">⚠️</span>
+            <h3>Reset Session?</h3>
+          </div>
+          <div class="modal-body">
+            <p>This will:</p>
+            <ul class="modal-list">
+              <li>Clear all scraped results</li>
+              <li>Reset scraping progress</li>
+            </ul>
+            <p class="modal-note">✅ Your settings and daily limits will be kept.</p>
+            <p id="unpushedWarning" class="unpushed-warning hidden">
+              <strong>⚠️ You have <span id="unpushedCount">0</span> unpushed profiles!</strong><br>
+              This data will be lost.
+            </p>
+          </div>
+          <div class="modal-footer">
+            <button id="cancelReset" class="secondary">Cancel</button>
+            <button id="confirmReset" class="danger">Reset Session</button>
+          </div>
+        </div>
+      </div>
+      <script src="popup.js"></script>
 </body>
 
 </html>

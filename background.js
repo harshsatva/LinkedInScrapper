@@ -53,6 +53,44 @@ function getRandomRestTime(minMinutes, maxMinutes) {
     return Math.floor(minutes * 60 * 1000);
 }
 
+async function persistScrapedResults() {
+    try {
+        await chrome.storage.local.set({
+            scrapedResults: scrapingResults,
+            lastPushIndex: lastPushIndex
+        });
+        console.log(`✅ Persisted ${scrapingResults.length} results to storage`);
+    } catch (error) {
+        console.error("Failed to persist scraped results:", error);
+    }
+}
+
+async function loadScrapedResults() {
+    try {
+        const stored = await chrome.storage.local.get(['scrapedResults', 'lastPushIndex']);
+
+        if (stored.scrapedResults && Array.isArray(stored.scrapedResults)) {
+            scrapingResults = stored.scrapedResults;
+            console.log(`✅ Loaded ${scrapingResults.length} results from storage`);
+        }
+
+        if (stored.lastPushIndex !== undefined) {
+            lastPushIndex = stored.lastPushIndex;
+        }
+    } catch (error) {
+        console.error("Failed to load scraped results:", error);
+    }
+}
+
+async function clearPersistedResults() {
+    try {
+        await chrome.storage.local.remove(['scrapedResults', 'lastPushIndex']);
+        console.log("✅ Cleared persisted results from storage");
+    } catch (error) {
+        console.error("Failed to clear persisted results:", error);
+    }
+}
+
 // State persistence
 async function persistState() {
     try {
@@ -69,12 +107,16 @@ async function persistState() {
             scrapingResultsCount: scrapingResults.length,
             dailyScrapeCount,
             lastScrapeDate,
-            sessionSheetId,  // Store session sheet ID
-            sessionGid,      // Store session GID
+            sessionSheetId,
+            sessionGid,
             timestamp: Date.now()
         };
 
         await chrome.storage.local.set({ backgroundState: state });
+
+        // ALSO persist the actual scraped results
+        await persistScrapedResults();
+
         console.log("State persisted");
     } catch (error) {
         console.warn("Could not persist state:", error);
@@ -85,11 +127,11 @@ async function persistState() {
 async function restoreState() {
     try {
         const stored = await chrome.storage.local.get(['backgroundState']);
-        
+
         if (stored.backgroundState) {
             const state = stored.backgroundState;
             const age = Date.now() - (state.timestamp || 0);
-            
+
             // Only restore if state is less than 1 hour old
             if (age < 3600000) {
                 scrapingState = state.scrapingState || "idle";
@@ -98,14 +140,17 @@ async function restoreState() {
                 lastPushIndex = state.lastPushIndex || 0;
                 dailyScrapeCount = state.dailyScrapeCount || 0;
                 lastScrapeDate = state.lastScrapeDate || new Date().toDateString();
-                
+
                 // Only restore arrays if they exist
                 if (state.profileUrls && Array.isArray(state.profileUrls)) {
                     profileUrls = state.profileUrls;
                 }
-                
-                console.log(`State restored: ${scrapingState}, ${currentProfileIndex}/${totalProfiles}`);
-                
+
+                // ALSO load the actual scraped results
+                await loadScrapedResults();
+
+                console.log(`State restored: ${scrapingState}, ${currentProfileIndex}/${totalProfiles}, ${scrapingResults.length} results`);
+
                 // Check if we need to recover from auto-pause
                 if (state.isInAutoPause) {
                     await recoverAutoPauseState();
@@ -194,7 +239,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             switch (request.action) {
                 case "pageReady":
                     console.log(`📍 pageReady received: paused=${isPaused}, operationLock=${operationLock}, state=${scrapingState}`);
-                    
+
                     if (isPaused || operationLock || scrapingState !== "scraping") {
                         console.log(`⏭️ Ignoring pageReady - not actively scraping`);
                         return { status: "ignored" };
@@ -233,7 +278,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         completed: currentProfileIndex,
                         total: totalProfiles,
                         recordsSinceLastPush: scrapingResults.length - lastPushIndex
-                    }).catch(() => {});
+                    }).catch(() => { });
 
                     await persistState();
                     return { status: "paused", completed: currentProfileIndex };
@@ -250,9 +295,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     // CRITICAL: Validate sheet hasn't changed
                     const currentStorage = await chrome.storage.local.get(['sheetId', 'gid']);
                     if (!sessionSheetId || !sessionGid) {
-                        return { 
-                            status: "error", 
-                            message: "Session data missing. Please start a new scraping session." 
+                        return {
+                            status: "error",
+                            message: "Session data missing. Please start a new scraping session."
                         };
                     }
 
@@ -261,7 +306,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             session: `${sessionSheetId}/${sessionGid}`,
                             current: `${currentStorage.sheetId}/${currentStorage.gid}`
                         });
-                        
+
                         // Clear stale session
                         scrapingState = "idle";
                         isScrapingActive = false;
@@ -271,11 +316,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         totalProfiles = 0;
                         sessionSheetId = null;
                         sessionGid = null;
-                        
+
                         await persistState();
-                        
-                        return { 
-                            status: "session_invalid", 
+
+                        return {
+                            status: "session_invalid",
                             message: "Sheet changed. Please start a new scraping session.",
                             requiresRefresh: true
                         };
@@ -305,7 +350,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         currentIndex: currentProfileIndex,
                         total: totalProfiles,
                         recordsSinceLastPush: scrapingResults.length - lastPushIndex
-                    }).catch(() => {});
+                    }).catch(() => { });
 
                     await persistState();
                     setTimeout(() => scrapeNextProfile(), 1000);
@@ -411,7 +456,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                                 total: totalProfiles,
                                 recordsSinceLastPush: scrapingResults.length - lastPushIndex,
                                 naturalResume: false
-                            }).catch(() => {});
+                            }).catch(() => { });
 
                             await persistState();
                             setTimeout(() => scrapeNextProfile(), 1000);
@@ -458,7 +503,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 case "clearResults":
                     scrapingResults = [];
                     lastPushIndex = 0;
+
+                    // ✅ CLEAR PERSISTED RESULTS from storage
+                    await clearPersistedResults();
                     await persistState();
+
                     return { status: "cleared" };
 
                 case "pushToSheets":
@@ -466,13 +515,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     try {
                         await pushDataToSheets();
                         lastPushIndex = scrapingResults.length;
+
+                        // ✅ CLEAR PERSISTED RESULTS after successful manual push
+                        await clearPersistedResults();
                         await persistState();
-                        
+
                         chrome.runtime.sendMessage({
                             action: "pushCompleted",
                             preservedState: previousState,
                             resultCount: scrapingResults.length
-                        }).catch(() => {});
+                        }).catch(() => { });
 
                         return { success: true };
                     } catch (error) {
@@ -495,6 +547,37 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     } catch (error) {
                         return { token: null, error: error.message };
                     }
+
+                case "resetSession":
+                    // Clear all memory state
+                    profileUrls = [];
+                    scrapingResults = [];
+                    currentProfileIndex = 0;
+                    totalProfiles = 0;
+                    lastPushIndex = 0;
+                    sessionSheetId = null;
+                    sessionGid = null;
+                    scrapingState = "idle";
+                    isScrapingActive = false;
+                    isPaused = false;
+                    isInAutoPause = false;
+                    recordsScrapedSinceLastAutoPause = 0;
+
+                    // Clear all timeouts
+                    cleanupAllOperations();
+
+                    // Clear only session storage (NOT daily limits or settings)
+                    await chrome.storage.local.remove([
+                        'scrapedResults',
+                        'lastPushIndex',
+                        'resultsTimestamp',
+                        'backgroundState',
+                        'autoPauseState'
+                    ]);
+
+                    console.log("✅ Session reset completed");
+
+                    return { status: "reset", message: "Session cleared successfully" };
 
                 default:
                     return { status: "unknown_action" };
@@ -588,7 +671,7 @@ function attemptProfileScraping() {
 }
 
 function getCurrentProfileUrl() {
-    if (!profileUrls || !Array.isArray(profileUrls) || 
+    if (!profileUrls || !Array.isArray(profileUrls) ||
         currentProfileIndex < 0 || currentProfileIndex >= profileUrls.length) {
         return null;
     }
@@ -611,23 +694,23 @@ function setupEnhancedPageLoadDetection() {
 
     currentTabListener = (tabId, changeInfo, tab) => {
         if (isPaused) return;
-        
+
         if (tabId === activeTabId && changeInfo.status === "complete") {
             const now = Date.now();
-            
+
             // Debounce: ignore if we just processed a complete event
             if (now - lastCompleteTime < DEBOUNCE_DELAY) {
                 console.log("⏭️ Ignoring duplicate 'complete' event (debounced)");
                 return;
             }
-            
+
             lastCompleteTime = now;
-            
+
             if (pageLoadTimeout) {
                 clearTimeout(pageLoadTimeout);
                 pageLoadTimeout = null;
             }
-            
+
             setupContentReadinessTimeout(3000);
         }
     };
@@ -727,7 +810,7 @@ async function initiateProfileScraping() {
                 } catch (pingError) {
                     pingAttempts++;
                     console.log(`⚠️ Ping attempt ${pingAttempts}/${maxPingAttempts} failed`);
-                    
+
                     if (pingAttempts < maxPingAttempts) {
                         // Exponential backoff
                         await new Promise(resolve => setTimeout(resolve, 1000 * pingAttempts));
@@ -776,7 +859,7 @@ async function initiateProfileScraping() {
                     error.message.includes("message channel closed") ||
                     error.message.includes("No tab with id") ||
                     error.message.includes("Tab no longer exists")) {
-                    
+
                     // These errors mean the page reloaded or tab closed
                     if (currentRetryCount < maxRetries) {
                         console.log(`🔄 Page reload detected, will retry (${currentRetryCount + 1}/${maxRetries})`);
@@ -792,7 +875,7 @@ async function initiateProfileScraping() {
                 }
             }
         }
-    }, 3000); // Increased from 2000ms to 3000ms
+    }, 8000); // Increased from 2000ms to 8000ms
 }
 
 function handlePageLoadError(errorReason) {
@@ -811,7 +894,7 @@ function handlePageLoadError(errorReason) {
     if (errorReason.includes("404")) {
         currentProfileIndex++;
         cleanupPageLoadListeners();
-        
+
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
             currentIndex: currentProfileIndex,
@@ -821,7 +904,7 @@ function handlePageLoadError(errorReason) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: 'skipped_404'
-        }).catch(() => {});
+        }).catch(() => { });
 
         continueToNextProfile();
         return;
@@ -912,7 +995,7 @@ async function handleProfileResult(profile, url) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: 'skipped_404'
-        }).catch(() => {});
+        }).catch(() => { });
 
         continueToNextProfile();
         return;
@@ -922,6 +1005,9 @@ async function handleProfileResult(profile, url) {
         scrapingResults.push(profile);
         recordsScrapedSinceLastAutoPause++;
         console.log(`✅ Added profile to results. Total: ${scrapingResults.length}, URL: ${profile["Profile Url"]}`);
+
+        // ✅ PERSIST RESULTS IMMEDIATELY after adding new profile
+        await persistScrapedResults();
         await persistState();
     } else {
         console.warn(`⚠️ Profile has no valid data, not adding to results. Name: ${profile.Name}`);
@@ -930,8 +1016,8 @@ async function handleProfileResult(profile, url) {
     const recordsSinceLastPush = scrapingResults.length - lastPushIndex;
 
     // Check auto-pause
-    if (autoPauseEnabled && hasValidData && 
-        recordsScrapedSinceLastAutoPause >= autoPauseInterval && 
+    if (autoPauseEnabled && hasValidData &&
+        recordsScrapedSinceLastAutoPause >= autoPauseInterval &&
         !isInAutoPause) {
         console.log(`Auto-pause after ${recordsScrapedSinceLastAutoPause} records`);
         recordsScrapedSinceLastAutoPause = 0;
@@ -953,7 +1039,7 @@ async function handleProfileResult(profile, url) {
         chrome.runtime.sendMessage({
             action: "dailyScrapeCountUpdated",
             count: dailyScrapeCount
-        }).catch(() => {});
+        }).catch(() => { });
 
         if (dailyScrapeCount >= maxScrapePerDay) {
             console.log(`Daily limit reached: ${maxScrapePerDay}`);
@@ -961,7 +1047,7 @@ async function handleProfileResult(profile, url) {
                 action: "dailyLimitReached",
                 count: dailyScrapeCount,
                 maxLimit: maxScrapePerDay
-            }).catch(() => {});
+            }).catch(() => { });
 
             finalizeScraping();
             return;
@@ -975,18 +1061,21 @@ async function handleProfileResult(profile, url) {
             currentIndex: currentProfileIndex,
             total: totalProfiles,
             recordCount: scrapingResults.length
-        }).catch(() => {});
+        }).catch(() => { });
 
         try {
             await pushDataToSheets();
             lastPushIndex = scrapingResults.length;
-            
+
+            // ✅ CLEAR PERSISTED RESULTS after successful push
+            await clearPersistedResults();
+
             chrome.runtime.sendMessage({
                 action: "autoPushCompleted",
                 currentIndex: currentProfileIndex,
                 total: totalProfiles,
                 recordCount: scrapingResults.length
-            }).catch(() => {});
+            }).catch(() => { });
         } catch (error) {
             console.error("Auto-push failed:", error);
             chrome.runtime.sendMessage({
@@ -994,7 +1083,7 @@ async function handleProfileResult(profile, url) {
                 error: error.message,
                 currentIndex: currentProfileIndex,
                 total: totalProfiles
-            }).catch(() => {});
+            }).catch(() => { });
         }
 
         continueToNextProfile();
@@ -1008,11 +1097,12 @@ async function handleProfileResult(profile, url) {
             recordsSinceLastPush: scrapingResults.length - lastPushIndex,
             validRecordsCount: scrapingResults.length,
             profileStatus: hasValidData ? 'success' : 'failed'
-        }).catch(() => {});
+        }).catch(() => { });
 
         continueToNextProfile();
     }
 }
+
 
 function continueToNextProfile() {
     if (currentProfileIndex < totalProfiles && isScrapingActive && !isPaused) {
@@ -1064,7 +1154,7 @@ async function triggerAutoPause() {
         total: totalProfiles,
         restTime: currentRestTime,
         recordsProcessed: recordsScrapedSinceLastAutoPause
-    }).catch(() => {});
+    }).catch(() => { });
 
     autoPauseTimeout = setTimeout(() => {
         resumeFromAutoPause();
@@ -1133,19 +1223,19 @@ async function resumeFromAutoPause() {
                 total: totalProfiles,
                 recordCount: recordsSinceLastPush,
                 isResumeAutoPush: true
-            }).catch(() => {});
+            }).catch(() => { });
 
             try {
                 await pushDataToSheets();
                 lastPushIndex = scrapingResults.length;
-
+                await clearPersistedResults();
                 chrome.runtime.sendMessage({
                     action: "autoPushCompleted",
                     currentIndex: currentProfileIndex,
                     total: totalProfiles,
                     recordCount: scrapingResults.length,
                     isResumeAutoPush: true
-                }).catch(() => {});
+                }).catch(() => { });
 
                 isScrapingActive = true;
                 scrapingState = "scraping";
@@ -1156,7 +1246,7 @@ async function resumeFromAutoPause() {
                     total: totalProfiles,
                     recordsSinceLastPush: 0,
                     naturalResume: true
-                }).catch(() => {});
+                }).catch(() => { });
 
                 await persistState();
                 setTimeout(() => scrapeNextProfile(), 2000);
@@ -1170,7 +1260,7 @@ async function resumeFromAutoPause() {
                     currentIndex: currentProfileIndex,
                     total: totalProfiles,
                     isResumeAutoPush: true
-                }).catch(() => {});
+                }).catch(() => { });
 
                 isScrapingActive = true;
                 scrapingState = "scraping";
@@ -1181,7 +1271,7 @@ async function resumeFromAutoPause() {
                     total: totalProfiles,
                     recordsSinceLastPush: recordsSinceLastPush,
                     naturalResume: true
-                }).catch(() => {});
+                }).catch(() => { });
 
                 await persistState();
                 setTimeout(() => scrapeNextProfile(), 2000);
@@ -1200,7 +1290,7 @@ async function resumeFromAutoPause() {
                 total: totalProfiles,
                 recordsSinceLastPush: recordsSinceLastPush,
                 naturalResume: true
-            }).catch(() => {});
+            }).catch(() => { });
 
             await persistState();
             setTimeout(() => scrapeNextProfile(), 2000);
@@ -1244,11 +1334,14 @@ async function finalizeScraping() {
             total: totalProfiles,
             recordCount: remainingRecords,
             isFinalPush: true
-        }).catch(() => {});
+        }).catch(() => { });
 
         try {
             await pushDataToSheets();
             lastPushIndex = scrapingResults.length;
+
+            // ✅ CLEAR PERSISTED RESULTS after final push
+            await clearPersistedResults();
 
             chrome.runtime.sendMessage({
                 action: "autoPushCompleted",
@@ -1256,7 +1349,7 @@ async function finalizeScraping() {
                 total: totalProfiles,
                 recordCount: scrapingResults.length,
                 isFinalPush: true
-            }).catch(() => {});
+            }).catch(() => { });
 
         } catch (error) {
             console.error("Final auto-push failed:", error);
@@ -1266,7 +1359,7 @@ async function finalizeScraping() {
                 isFinalPush: true,
                 currentIndex: currentProfileIndex,
                 total: totalProfiles
-            }).catch(() => {});
+            }).catch(() => { });
         }
     }
 
@@ -1274,7 +1367,7 @@ async function finalizeScraping() {
         action: "scrapingCompleted",
         total: scrapingResults.length,
         results: scrapingResults
-    }).catch(() => {});
+    }).catch(() => { });
 
     await persistState();
 }
@@ -1393,7 +1486,7 @@ async function pushDataToSheets() {
         console.log(`📍 LinkedIn URL column index: ${urlIndex}`);
         console.log(`📊 Sheet has ${rows.length - 1} data rows (excluding header)`);
         console.log(`📊 Scraped results: ${scrapingResults.length} profiles`);
-        
+
         // Sample the first few URLs from sheet for debugging
         console.log(`📋 Sample sheet URLs:`);
         for (let i = 1; i <= Math.min(3, rows.length - 1); i++) {
@@ -1401,7 +1494,7 @@ async function pushDataToSheets() {
                 console.log(`  Row ${i}: ${rows[i][urlIndex].substring(0, 60)}...`);
             }
         }
-        
+
         console.log(`📋 Sample scraped URLs:`);
         for (let i = 0; i < Math.min(3, scrapingResults.length); i++) {
             if (scrapingResults[i]["Profile Url"]) {
@@ -1444,12 +1537,12 @@ async function pushDataToSheets() {
                     .replace(/\/$/, "")
                     .replace(/^https?:\/\//, "http://")  // Force http
                     .toLowerCase();
-                
+
                 // Ensure www. is present
                 if (!normalized.includes('www.')) {
                     normalized = normalized.replace('http://linkedin.com', 'http://www.linkedin.com');
                 }
-                
+
                 return normalized;
             };
 
@@ -1459,14 +1552,14 @@ async function pushDataToSheets() {
             const matchIndex = rows.findIndex((r, i) => {
                 if (i === 0) return false;
                 if (!r[urlIndex]) return false;
-                
+
                 const rowUrl = normalizeUrl(r[urlIndex]);
                 const matches = rowUrl === profileUrl;
-                
+
                 if (matches) {
                     console.log(`  ✅ Found match at row ${i}: ${rowUrl.substring(0, 50)}...`);
                 }
-                
+
                 return matches;
             });
 
@@ -1488,7 +1581,7 @@ async function pushDataToSheets() {
 
             headerRow.forEach((header, colIndex) => {
                 if (requiredColumns.includes(header)) {
-                    const scrapedDataKey = Object.keys(fieldMapping).find(key => 
+                    const scrapedDataKey = Object.keys(fieldMapping).find(key =>
                         fieldMapping[key] === header
                     );
 
@@ -1496,9 +1589,9 @@ async function pushDataToSheets() {
                         const newValue = profile[scrapedDataKey];
                         const currentValue = currentRow[colIndex] || "";
 
-                        if (currentValue !== newValue && 
+                        if (currentValue !== newValue &&
                             newValue.trim() &&
-                            !newValue.startsWith("ERROR:") && 
+                            !newValue.startsWith("ERROR:") &&
                             newValue !== "Unknown") {
                             currentRow[colIndex] = newValue;
                             updatesCount++;
@@ -1509,7 +1602,7 @@ async function pushDataToSheets() {
 
             if (updatesCount > 0) {
                 console.log(`  📝 Updating row ${matchIndex + 1} with ${updatesCount} field changes`);
-                
+
                 try {
                     const lastCol = columnToLetter(currentRow.length);
                     const updateRange = `'${workingSheetName}'!A${matchIndex + 1}:${lastCol}${matchIndex + 1}`;
@@ -1529,12 +1622,12 @@ async function pushDataToSheets() {
 
         console.log(`Push completed. Updated ${updatedCount} rows`);
         console.log(`📊 Push summary: ${updatedCount} updated, ${skippedCount} skipped (no URL), ${noMatchCount} no match found`);
-        
+
         if (noMatchCount > 0) {
             console.warn(`⚠️ WARNING: ${noMatchCount} profiles could not be matched to sheet rows!`);
             console.warn(`⚠️ This usually means the LinkedIn URLs in your sheet don't match the scraped URLs`);
         }
-        
+
         await persistState();
 
     } catch (error) {
