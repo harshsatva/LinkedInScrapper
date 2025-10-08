@@ -846,7 +846,7 @@ async function initiateProfileScraping() {
             // Increased timeout for actual scraping
             const scrapeResponse = await Promise.race([
                 chrome.tabs.sendMessage(activeTabId, { action: "scrapeProfile" }),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Scrape timeout')), 20000)) // Increased to 20s
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Scrape timeout')), 120000)) 
             ]);
 
             console.log("✅ Scrape command acknowledged");
