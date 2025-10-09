@@ -17,7 +17,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (isProcessingScrape) {
             const elapsed = Date.now() - (scrapeStartTime || 0);
             
-            // If stuck for more than 3 minutes, reset and allow retry
             if (elapsed > MAX_SCRAPE_TIME) {
                 console.warn(`⚠️ Previous scrape timed out (${Math.floor(elapsed/1000)}s), allowing retry`);
                 isProcessingScrape = false;
@@ -32,27 +31,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         isProcessingScrape = true;
         scrapeStartTime = Date.now();
         
-        // Handle scraping with proper error recovery
+        // ✅ FIXED: Handle scraping and send response via callback
         handleScrapeProfile()
             .then(result => {
-                sendResponse(result);
+                isProcessingScrape = false;
+                scrapeStartTime = null;
+                
+                // Send profile data via runtime.sendMessage (existing pattern)
+                // The sendResponse is NOT used for profile data
+                console.log("✅ Scrape completed");
+                sendResponse({ status: "acknowledged" }); // Simple ack
             })
             .catch(error => {
                 console.error("❌ Scrape failed:", error);
-                sendResponse({ status: "error", message: error.message });
-            })
-            .finally(() => {
                 isProcessingScrape = false;
                 scrapeStartTime = null;
+                sendResponse({ status: "error", message: error.message });
             });
         
-        return true; // Keep channel open for async response
+        return true; // Keep channel open for async
     }
     
     return false;
 });
 
-function waitForLinkedInProfile(maxWait = 4000) {
+function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
     return new Promise((resolve) => {
         const start = Date.now();
         const checkInterval = 150;
@@ -84,15 +87,31 @@ function waitForLinkedInProfile(maxWait = 4000) {
 
 // Improved pageReady with deduplication
 (async () => {
+    // CRITICAL: Wait for DOM to be fully ready
+    if (document.readyState === 'loading') {
+        await new Promise(resolve => {
+            document.addEventListener('DOMContentLoaded', resolve, { once: true });
+        });
+    }
+    
+    // Additional wait for LinkedIn SPA
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    
     // Use session storage to prevent duplicates across injections
     const sessionKey = 'linkedin_scraper_page_ready_sent';
     const currentUrl = window.location.href;
     
     try {
         const lastSent = sessionStorage.getItem(sessionKey);
-        if (lastSent === currentUrl) {
-            console.log("📌 pageReady already sent for this URL, skipping");
-            return;
+        const lastSentTime = sessionStorage.getItem(sessionKey + '_time');
+        
+        // Only skip if sent for same URL within last 5 seconds
+        if (lastSent === currentUrl && lastSentTime) {
+            const elapsed = Date.now() - parseInt(lastSentTime);
+            if (elapsed < 5000) {
+                console.log("📌 pageReady already sent recently, skipping");
+                return;
+            }
         }
     } catch (e) {
         // SessionStorage might fail, fall back to variable check
@@ -102,22 +121,24 @@ function waitForLinkedInProfile(maxWait = 4000) {
         }
     }
     
-    const hasContent = await waitForLinkedInProfile(4000);
+    const hasContent = await waitForLinkedInProfile(5000);
     
     if (!hasContent) {
-        console.warn("⚠️ LinkedIn content not found after 4s");
+        console.warn("⚠️ LinkedIn content not found after 5s");
     }
     
     try {
         await chrome.runtime.sendMessage({
             action: "pageReady",
             url: currentUrl,
-            hasContent
+            hasContent,
+            timestamp: Date.now()
         });
         
         pageReadySent = true;
         try {
             sessionStorage.setItem(sessionKey, currentUrl);
+            sessionStorage.setItem(sessionKey + '_time', Date.now().toString());
         } catch (e) {
             // Ignore sessionStorage errors
         }
@@ -132,11 +153,13 @@ function waitForLinkedInProfile(maxWait = 4000) {
                 await chrome.runtime.sendMessage({
                     action: "pageReady",
                     url: currentUrl,
-                    hasContent
+                    hasContent,
+                    timestamp: Date.now()
                 });
                 pageReadySent = true;
                 try {
                     sessionStorage.setItem(sessionKey, currentUrl);
+                    sessionStorage.setItem(sessionKey + '_time', Date.now().toString());
                 } catch (e) {}
                 console.log("✅ pageReady sent on retry");
             } catch (retryError) {
@@ -340,7 +363,7 @@ async function extractAboutSection() {
                 "div.full-width.t-14.t-normal.t-black span[aria-hidden='true']",
                 ".pv-about__summary-text",
                 "div[class*='full-width t-14 t-normal t-black'] span[aria-hidden='true']",
-                "div[class*='full-width'] span[aria-hidden='true']" // More flexible
+                "div[class*='full-width'] span[aria-hidden='true']"
             ];
 
             for (const selector of textSelectors) {
@@ -588,7 +611,6 @@ async function extractFollowersAndConnections() {
     try {
         await dataExtractionPause('connections');
 
-        // Find by semantic content rather than class names
         const topCard = document.querySelector('.pv-text-details__left-panel, .ph5, [class*="pv-text-details"]');
         let list = null;
         
@@ -637,7 +659,6 @@ async function extractFollowersAndConnections() {
     return data;
 }
 
-// Skills and Interests extraction with improved error recovery
 async function extractSkills() {
     console.log('🔍 Starting extractSkills...');
     const skillsData = [];
@@ -660,7 +681,6 @@ async function extractSkills() {
         await new Promise(resolve => setTimeout(resolve, Math.random() * 800 + 600));
         showAllBtn.click();
 
-        // Wait for skills page
         await new Promise(resolve => setTimeout(resolve, 3000));
 
         const skillItems = document.querySelectorAll('li.pvs-list__paged-list-item, li[class*="pvs-list"]');
@@ -712,7 +732,6 @@ async function slowScrollThroughSkills() {
     await new Promise(resolve => setTimeout(resolve, 1000));
 }
 
-// Improved navigation with fallback
 async function safeNavigateBack(originalUrl) {
     console.log('🔙 Safe navigate back...');
     
@@ -745,7 +764,6 @@ async function safeNavigateBack(originalUrl) {
             await new Promise(resolve => setTimeout(resolve, 2500));
         }
 
-        // Verify we're back - if not, force navigate
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (!window.location.href.includes('/in/')) {
             console.log("⚠️ Not on profile, forcing navigation");
@@ -850,7 +868,6 @@ async function extractInterests() {
 
         await new Promise(resolve => setTimeout(resolve, Math.random() * 2000 + 4000));
 
-        // Close modal
         const closeBtn = document.querySelector('button[data-test-modal-close-btn], button[aria-label*="Dismiss"]');
         if (closeBtn) {
             closeBtn.click();
@@ -914,7 +931,6 @@ async function extractLinkedInProfile() {
     };
 
     try {
-        // Name
         console.log('📝 Extracting Name...');
         await dataExtractionPause('name');
         const nameSelectors = ["h1", "div.text-heading-xlarge", "h1.text-heading-xlarge"];
@@ -928,7 +944,6 @@ async function extractLinkedInProfile() {
             }
         }
 
-        // Designation
         console.log('📝 Extracting Designation...');
         await dataExtractionPause('title');
         const headlineSelectors = [
@@ -947,7 +962,6 @@ async function extractLinkedInProfile() {
             }
         }
 
-        // Location
         console.log('📝 Extracting Location...');
         await dataExtractionPause('location');
         const locationSelectors = [
@@ -977,12 +991,10 @@ async function extractLinkedInProfile() {
             }
         }
 
-        // Followers & Connections
         const followersConnections = await extractFollowersAndConnections();
         data["Followers"] = followersConnections.followers;
         data["Connections"] = followersConnections.connections;
 
-        // Experience
         console.log('📝 Extracting Experience...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('experience')));
         const experienceData = await extractExperience();
@@ -996,7 +1008,6 @@ async function extractLinkedInProfile() {
             data["Current Position"] = data["Designation"];
         }
 
-        // Education
         console.log('📝 Extracting Education...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('education')));
         data["Education"] = await extractEducation();
@@ -1004,15 +1015,12 @@ async function extractLinkedInProfile() {
             console.log(`✅ Education extracted`);
         }
 
-        // Skills
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('default')));
         data["Skills"] = await extractSkills();
 
-        // Interests
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('default')));
         data["Interests"] = await extractInterests();
 
-        // About
         console.log('📝 Extracting About...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('about')));
         data["About"] = await extractAboutSection();
