@@ -47,7 +47,10 @@ let operationLock = false;
 let injectedTabs = new Set();
 let lastInjectionTime = new Map();
 
-// Helper functions
+// NEW: Safety timeout tracking
+let currentSafetyTimeout = null;
+let waitingForProfileResult = false;
+
 function getRandomInterval(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
 }
@@ -125,7 +128,6 @@ async function persistState() {
     }
 }
 
-// FIXED: Better state restoration with validation
 async function restoreState() {
     try {
         const stored = await chrome.storage.local.get(['backgroundState']);
@@ -134,7 +136,6 @@ async function restoreState() {
             const state = stored.backgroundState;
             const age = Date.now() - (state.timestamp || 0);
 
-            // Only restore if state is less than 2 hours old (increased from 1 hour)
             if (age < 7200000) {
                 scrapingState = state.scrapingState || "idle";
                 currentProfileIndex = state.currentProfileIndex || 0;
@@ -151,7 +152,6 @@ async function restoreState() {
 
                 await loadScrapedResults();
 
-                // FIXED: Validate tab still exists before restoring activeTabId
                 if (state.activeTabId) {
                     try {
                         const tab = await chrome.tabs.get(state.activeTabId);
@@ -170,7 +170,6 @@ async function restoreState() {
 
                 console.log(`State restored: ${scrapingState}, ${currentProfileIndex}/${totalProfiles}, ${scrapingResults.length} results`);
 
-                // Check if we need to recover from auto-pause
                 if (state.isInAutoPause) {
                     await recoverAutoPauseState();
                 }
@@ -183,7 +182,6 @@ async function restoreState() {
     }
 }
 
-// OAuth authentication
 async function authenticate() {
     return new Promise((resolve, reject) => {
         chrome.identity.launchWebAuthFlow(
@@ -211,7 +209,7 @@ async function authenticate() {
 
 function isTokenValid(token, expiryTime) {
     if (!token || !expiryTime) return false;
-    return Date.now() < (expiryTime - 300000); // 5 min buffer
+    return Date.now() < (expiryTime - 300000); 
 }
 
 async function getAccessToken() {
@@ -230,7 +228,6 @@ async function getAccessToken() {
     return authenticate();
 }
 
-// Initialize daily limits
 async function initializeDailyLimit() {
     const result = await chrome.storage.local.get(['dailyScrapeCount', 'lastScrapeDate', 'maxScrapePerDay']);
     const today = new Date().toDateString();
@@ -249,10 +246,9 @@ async function initializeDailyLimit() {
     lastScrapeDate = today;
 }
 
-// FIXED: Proper mutex usage for critical operations
 async function acquireLock(operation, timeout = 30000) {
     const startTime = Date.now();
-    
+
     while (operationLock) {
         if (Date.now() - startTime > timeout) {
             console.error(`Lock timeout for operation: ${operation}`);
@@ -260,7 +256,7 @@ async function acquireLock(operation, timeout = 30000) {
         }
         await new Promise(resolve => setTimeout(resolve, 100));
     }
-    
+
     operationLock = true;
     console.log(`🔒 Lock acquired for: ${operation}`);
     return true;
@@ -271,7 +267,6 @@ function releaseLock(operation) {
     console.log(`🔓 Lock released for: ${operation}`);
 }
 
-// Message handler
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     console.log(`Message received: ${request.action}, state: ${scrapingState}, lock: ${operationLock}`);
 
@@ -296,9 +291,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         return { status: "404_detected" };
                     }
 
-                    // REMOVED: No longer calling initiateProfileScraping from pageReady
-                    // The scraping flow is now controlled by setupEnhancedPageLoadDetection
-
                     return { status: "acknowledged" };
 
                 case "pauseScraping":
@@ -306,7 +298,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         return { status: "not_scraping" };
                     }
 
-                    // Acquire lock for state change
                     const pauseLockAcquired = await acquireLock("pauseScraping", 5000);
                     if (!pauseLockAcquired) {
                         return { status: "error", message: "Could not acquire lock" };
@@ -340,14 +331,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         return { status: "completed", message: "All profiles completed" };
                     }
 
-                    // Acquire lock for state change
                     const resumeLockAcquired = await acquireLock("resumeScraping", 5000);
                     if (!resumeLockAcquired) {
                         return { status: "error", message: "Could not acquire lock" };
                     }
 
                     try {
-                        // CRITICAL: Validate sheet hasn't changed
                         const currentStorage = await chrome.storage.local.get(['sheetId', 'gid']);
                         if (!sessionSheetId || !sessionGid) {
                             return {
@@ -362,7 +351,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                                 current: `${currentStorage.sheetId}/${currentStorage.gid}`
                             });
 
-                            // Clear stale session
                             scrapingState = "idle";
                             isScrapingActive = false;
                             isPaused = false;
@@ -381,13 +369,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             };
                         }
 
-                        // Get fresh active tab
                         const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
                         if (tabs.length === 0) {
                             return { status: "error", message: "No active tab found" };
                         }
 
-                        // FIXED: Validate tab is on LinkedIn
                         const tab = tabs[0];
                         if (!tab.url || !tab.url.includes('linkedin.com')) {
                             return { status: "error", message: "Active tab must be on LinkedIn" };
@@ -420,7 +406,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     }
 
                 case "startScraping":
-                    // Acquire lock for starting scraping
                     const startLockAcquired = await acquireLock("startScraping", 5000);
                     if (!startLockAcquired) {
                         return { status: "processing", message: "Already processing" };
@@ -441,7 +426,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             return { status: "error", message: "No tab ID provided" };
                         }
 
-                        // Validate tab exists and is on LinkedIn
                         try {
                             const tab = await chrome.tabs.get(activeTabId);
                             if (!tab.url || (!tab.url.includes('linkedin.com') && !tab.url.startsWith('http'))) {
@@ -451,7 +435,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             return { status: "error", message: "Invalid tab ID" };
                         }
 
-                        // Get current sheet info from storage
                         const sheetStorage = await chrome.storage.local.get(['sheetId', 'gid']);
                         sessionSheetId = sheetStorage.sheetId;
                         sessionGid = sheetStorage.gid;
@@ -462,7 +445,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
                         console.log(`Starting new session for sheet: ${sessionSheetId}/${sessionGid}`);
 
-                        // Reset state for fresh start
                         if (scrapingState !== "paused") {
                             scrapingResults = [];
                             currentProfileIndex = 0;
@@ -476,8 +458,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         scrapingState = "scraping";
 
                         await persistState();
-                        
-                        // Start scraping after releasing lock
+
                         setTimeout(() => scrapeNextProfile(), 100);
 
                         return {
@@ -492,6 +473,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 case "profileScraped":
                     if (isPaused) {
                         return { status: "ignored" };
+                    }
+
+                    if (!waitingForProfileResult) {
+                        console.warn("⚠️ Received late/duplicate profileScraped message, ignoring");
+                        return { status: "ignored_late" };
                     }
 
                     handleProfileResult(request.profile, request.url);
@@ -611,7 +597,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     }
 
                 case "resetSession":
-                    // Clear all memory state
                     profileUrls = [];
                     scrapingResults = [];
                     currentProfileIndex = 0;
@@ -626,20 +611,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     recordsScrapedSinceLastAutoPause = 0;
                     operationLock = false;
 
-                    // Clear all timeouts
                     cleanupAllOperations();
 
-                    // Clear injection tracking
                     injectedTabs.clear();
                     lastInjectionTime.clear();
 
-                    // Clear only session storage (NOT daily limits or settings)
                     await chrome.storage.local.remove([
                         'scrapedResults',
                         'lastPushIndex',
                         'resultsTimestamp',
                         'backgroundState',
-                        'autoPauseState'
+                        'autoPauseState',
+                        'accessToken', 'gid', 'selectedPersonalColumn', 'sheetId', 'sheetUrl', 'tokenExpiryTime'
                     ]);
 
                     console.log("✅ Session reset completed");
@@ -698,6 +681,11 @@ function cleanupAllOperations() {
         chrome.tabs.onUpdated.removeListener(currentTabListener);
         currentTabListener = null;
     }
+    if (currentSafetyTimeout) {
+        clearTimeout(currentSafetyTimeout);
+        currentSafetyTimeout = null;
+    }
+    waitingForProfileResult = false;
 }
 
 function isLinkedIn404Page(url) {
@@ -715,7 +703,7 @@ function scrapeNextProfile() {
         return;
     }
 
-    currentRetryCount = 0; // FIXED: Reset retry count for each new profile
+    currentRetryCount = 0; 
     attemptProfileScraping();
 }
 
@@ -770,7 +758,6 @@ function getCurrentProfileUrl() {
     return url.trim();
 }
 
-// FIXED: Improved page load detection with dynamic timing
 function setupEnhancedPageLoadDetection() {
     if (isPaused) return;
 
@@ -799,7 +786,6 @@ function setupEnhancedPageLoadDetection() {
                 pageLoadTimeout = null;
             }
 
-            // FIXED: Call initiateProfileScraping after page is complete
             console.log("✅ Page complete, initiating profile scraping");
             initiateProfileScraping();
         }
@@ -807,7 +793,6 @@ function setupEnhancedPageLoadDetection() {
 
     chrome.tabs.onUpdated.addListener(currentTabListener);
 
-    // FIXED: Reduced timeout from 15s to 10s (more reasonable)
     pageLoadTimeout = setTimeout(() => {
         if (isPaused) return;
         console.warn("⚠️ Page load timeout (10s)");
@@ -815,19 +800,17 @@ function setupEnhancedPageLoadDetection() {
     }, 10000);
 }
 
-// FIXED: Smart content script injection with reuse
 async function injectContentScriptIfNeeded(tabId) {
     const now = Date.now();
     const lastInjection = lastInjectionTime.get(tabId);
-    
-    // If injected within last 30 seconds, try to ping first
+
     if (lastInjection && (now - lastInjection) < 30000) {
         try {
             const pingResponse = await Promise.race([
                 chrome.tabs.sendMessage(tabId, { action: "ping" }),
                 new Promise((_, reject) => setTimeout(() => reject(new Error('Ping timeout')), 2000))
             ]);
-            
+
             if (pingResponse && pingResponse.status === "ready") {
                 console.log("✅ Content script already active, reusing");
                 return true;
@@ -836,19 +819,17 @@ async function injectContentScriptIfNeeded(tabId) {
             console.log("⚠️ Existing content script not responding, will re-inject");
         }
     }
-    
-    // Inject fresh content script
+
     try {
         await chrome.scripting.executeScript({
             target: { tabId: tabId },
             files: ['content.js']
         });
-        
+
         injectedTabs.add(tabId);
         lastInjectionTime.set(tabId, now);
         console.log("✅ Content script injected");
-        
-        // Wait for initialization
+
         await new Promise(resolve => setTimeout(resolve, 2000));
         return true;
     } catch (error) {
@@ -857,17 +838,14 @@ async function injectContentScriptIfNeeded(tabId) {
     }
 }
 
-// FIXED: Improved initiation with better error handling and timing
 async function initiateProfileScraping() {
     if (isPaused) return;
 
     cleanupPageLoadListeners();
 
-    // FIXED: Reduced initial wait from 15s to dynamic based on page state
-    const initialWait = 3000; // Start with 3 seconds
-    console.log(`⏳ Waiting ${initialWait/1000}s for LinkedIn to settle...`);
+    const initialWait = 8000 + Math.floor(Math.random() * 4000); 
     await new Promise(resolve => setTimeout(resolve, initialWait));
-    
+
     if (isPaused) return;
 
     try {
@@ -876,27 +854,23 @@ async function initiateProfileScraping() {
         const tab = await chrome.tabs.get(activeTabId);
         if (!tab) throw new Error("Tab no longer exists");
 
-        // Wait for tab to be complete with timeout
         let waitAttempts = 0;
         while (tab.status !== 'complete' && waitAttempts < 20) {
             await new Promise(resolve => setTimeout(resolve, 500));
             waitAttempts++;
         }
 
-        // FIXED: Additional wait for LinkedIn SPA (dynamic based on page complexity)
-        const spaWaitTime = 5000; // Reduced from 8000 to 5000
-        console.log(`⏳ Waiting ${spaWaitTime/1000}s for LinkedIn SPA...`);
+        const spaWaitTime = 7000;
+        console.log(`⏳ Waiting ${spaWaitTime / 1000}s for LinkedIn SPA...`);
         await new Promise(resolve => setTimeout(resolve, spaWaitTime));
 
         if (isPaused) return;
 
-        // FIXED: Smart content script injection with reuse
         const injected = await injectContentScriptIfNeeded(activeTabId);
         if (!injected) {
             throw new Error("Failed to inject content script");
         }
 
-        // FIXED: Robust ping mechanism with exponential backoff
         let scriptReady = false;
         let pingAttempts = 0;
         const maxPingAttempts = 5;
@@ -904,10 +878,10 @@ async function initiateProfileScraping() {
         while (!scriptReady && pingAttempts < maxPingAttempts) {
             try {
                 const backoffDelay = Math.min(1000 * Math.pow(1.5, pingAttempts), 5000);
-                
+
                 const pingResponse = await Promise.race([
                     chrome.tabs.sendMessage(activeTabId, { action: "ping" }),
-                    new Promise((_, reject) => 
+                    new Promise((_, reject) =>
                         setTimeout(() => reject(new Error('Ping timeout')), 3000)
                     )
                 ]);
@@ -934,15 +908,28 @@ async function initiateProfileScraping() {
 
         console.log("📤 Sending scrapeProfile command...");
 
-        // FIXED: Send scrape command with 3-minute timeout (unchanged, this is appropriate)
-        const scrapeResponse = await Promise.race([
+        const ackResponse = await Promise.race([
             chrome.tabs.sendMessage(activeTabId, { action: "scrapeProfile" }),
-            new Promise((_, reject) => 
-                setTimeout(() => reject(new Error('Scrape timeout')), 180000)
+            new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('Ack timeout')), 5000)
             )
         ]);
 
-        console.log("✅ Scrape command acknowledged:", scrapeResponse);
+        if (ackResponse.status === "acknowledged") {
+            console.log("✅ Scrape command acknowledged, waiting for results...");
+            waitingForProfileResult = true;
+            currentSafetyTimeout = setTimeout(() => {
+                if (waitingForProfileResult && !isPaused) {
+                    console.error("⚠️ Safety timeout: profile scraping took too long (5 min)");
+                    waitingForProfileResult = false;
+                    handlePageLoadError("Scraping safety timeout - may have crashed");
+                }
+            }, 300000); // 5 minutes
+        } else if (ackResponse.status === "already_processing") {
+            console.warn("⚠️ Content script already scraping");
+        }
+
+        console.log("✅ Scrape command acknowledged:", ackResponse);
 
     } catch (error) {
         console.error("❌ Failed to initiate scraping:", error);
@@ -952,7 +939,7 @@ async function initiateProfileScraping() {
                 error.message.includes("message channel closed") ||
                 error.message.includes("No tab with id") ||
                 error.message.includes("Tab no longer exists")) {
-                
+
                 if (currentRetryCount < maxRetries) {
                     console.log(`🔄 Connection error, will retry (${currentRetryCount + 1}/${maxRetries})`);
                     handlePageLoadError("Page connection lost");
@@ -984,7 +971,13 @@ function handlePageLoadError(errorReason) {
 
     if (errorReason.includes("404")) {
         currentProfileIndex++;
-        currentRetryCount = 0; // FIXED: Reset retry count
+        currentRetryCount = 0; 
+
+        if (currentSafetyTimeout) {
+            clearTimeout(currentSafetyTimeout);
+            currentSafetyTimeout = null;
+        }
+        waitingForProfileResult = false;
         cleanupPageLoadListeners();
 
         chrome.runtime.sendMessage({
@@ -1012,6 +1005,12 @@ function handlePageLoadError(errorReason) {
 
     console.error("Max retries exceeded");
 
+    if (currentSafetyTimeout) {
+        clearTimeout(currentSafetyTimeout);
+        currentSafetyTimeout = null;
+    }
+    waitingForProfileResult = false;
+
     const errorProfile = {
         "Name": `ERROR: ${errorReason}`,
         "Designation": "",
@@ -1030,7 +1029,7 @@ function handlePageLoadError(errorReason) {
         "Profile Url": url
     };
 
-    currentRetryCount = 0; // FIXED: Reset for next profile
+    currentRetryCount = 0; 
     cleanupPageLoadListeners();
     handleProfileResult(errorProfile, url);
 }
@@ -1064,6 +1063,12 @@ async function handleProfileResult(profile, url) {
         return;
     }
 
+    if (currentSafetyTimeout) {
+        clearTimeout(currentSafetyTimeout);
+        currentSafetyTimeout = null;
+    }
+    waitingForProfileResult = false;
+
     if (!url) {
         url = getCurrentProfileUrl() || "Unknown URL";
     }
@@ -1078,7 +1083,7 @@ async function handleProfileResult(profile, url) {
 
     if (is404 || isLinkedIn404Page(url)) {
         currentProfileIndex++;
-        currentRetryCount = 0; // FIXED: Reset retry count
+        currentRetryCount = 0; 
 
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
@@ -1108,21 +1113,19 @@ async function handleProfileResult(profile, url) {
 
     const recordsSinceLastPush = scrapingResults.length - lastPushIndex;
 
-    // Check auto-pause
     if (autoPauseEnabled && hasValidData &&
         recordsScrapedSinceLastAutoPause >= autoPauseInterval &&
         !isInAutoPause) {
         console.log(`Auto-pause after ${recordsScrapedSinceLastAutoPause} records`);
         recordsScrapedSinceLastAutoPause = 0;
-        currentRetryCount = 0; // FIXED: Reset retry count
+        currentRetryCount = 0; 
         triggerAutoPause();
         return;
     }
 
     currentProfileIndex++;
-    currentRetryCount = 0; // FIXED: Reset retry count for next profile
+    currentRetryCount = 0; 
 
-    // Check daily limit
     if (hasValidData) {
         dailyScrapeCount++;
         const today = new Date().toDateString();
@@ -1149,7 +1152,6 @@ async function handleProfileResult(profile, url) {
         }
     }
 
-    // Check auto-push
     if (hasValidData && recordsSinceLastPush >= autoPushInterval) {
         chrome.runtime.sendMessage({
             action: "autoPushStarted",
@@ -1236,7 +1238,6 @@ async function triggerAutoPause() {
         console.error("Failed to store auto-pause state:", error);
     }
 
-    // Generate new random intervals for next auto-pause
     autoPauseInterval = getRandomInterval(5, 10);
     autoPauseRestTime = getRandomRestTime(5, 10);
 
@@ -1280,7 +1281,6 @@ async function resumeFromAutoPause() {
             return;
         }
 
-        // Validate tab still exists
         let tabIsValid = false;
         if (activeTabId) {
             try {
@@ -1303,7 +1303,6 @@ async function resumeFromAutoPause() {
 
         const recordsSinceLastPush = scrapingResults.length - lastPushIndex;
 
-        // Check if auto-push needed before resuming
         if (recordsSinceLastPush >= autoPushInterval) {
             isInAutoPause = false;
             isScrapingActive = false;
@@ -1371,7 +1370,6 @@ async function resumeFromAutoPause() {
                 setTimeout(() => scrapeNextProfile(), 2000);
             }
         } else {
-            // Resume without push
             isInAutoPause = false;
             isScrapingActive = true;
             scrapingState = "scraping";
@@ -1420,7 +1418,6 @@ async function finalizeScraping() {
 
     const remainingRecords = scrapingResults.length - lastPushIndex;
 
-    // Final push if there are remaining records
     if (remainingRecords > 0) {
         chrome.runtime.sendMessage({
             action: "autoPushStarted",
@@ -1464,18 +1461,15 @@ async function finalizeScraping() {
     await persistState();
 }
 
-// FIXED: Improved URL normalization for consistent matching
 function normalizeUrl(url) {
     if (!url) return "";
-    
-    let normalized = url.toString().trim()
-        .replace(/\/$/, "")  // Remove trailing slash
-        .toLowerCase();      // Lowercase for comparison
 
-    // Normalize protocol - accept both http and https
+    let normalized = url.toString().trim()
+        .replace(/\/$/, "")  
+        .toLowerCase();     
+
     normalized = normalized.replace(/^https?:\/\//, "");
-    
-    // Ensure www. is present for consistency
+
     if (!normalized.includes('www.')) {
         normalized = normalized.replace('linkedin.com', 'www.linkedin.com');
     }
@@ -1504,7 +1498,6 @@ async function pushDataToSheets() {
             throw new Error("Missing sheet ID or GID");
         }
 
-        // Get sheet metadata
         const metadataResponse = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties`,
             {
@@ -1532,7 +1525,6 @@ async function pushDataToSheets() {
         const workingSheetName = targetSheet.properties.title;
         console.log(`Working with sheet: ${workingSheetName}`);
 
-        // Get current sheet data
         const sheetRange = `'${workingSheetName}'`;
         const sheetResponse = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(sheetRange)}?majorDimension=ROWS`,
@@ -1558,7 +1550,6 @@ async function pushDataToSheets() {
 
         let headerRow = rows[0];
 
-        // Define required columns
         const requiredColumns = [
             "Person - Designation",
             "Person - Current Position",
@@ -1575,7 +1566,6 @@ async function pushDataToSheets() {
             "Person - About"
         ];
 
-        // Add missing columns
         const missingColumns = requiredColumns.filter(col => !headerRow.includes(col));
 
         if (missingColumns.length > 0) {
@@ -1587,7 +1577,6 @@ async function pushDataToSheets() {
             await new Promise(resolve => setTimeout(resolve, 1000));
         }
 
-        // Find LinkedIn URL column
         const urlIndex = headerRow.indexOf("Person - LinkedIn");
         if (urlIndex === -1) {
             throw new Error("'Person - LinkedIn' column not found");
@@ -1597,7 +1586,6 @@ async function pushDataToSheets() {
         console.log(`📊 Sheet has ${rows.length - 1} data rows (excluding header)`);
         console.log(`📊 Scraped results: ${scrapingResults.length} profiles`);
 
-        // Field mapping
         const fieldMapping = {
             "Designation": "Person - Designation",
             "Current Position": "Person - Current Position",
@@ -1618,7 +1606,6 @@ async function pushDataToSheets() {
         let skippedCount = 0;
         let noMatchCount = 0;
 
-        // Process each scraped profile
         for (const profile of scrapingResults) {
             if (!profile["Profile Url"]) {
                 console.warn(`⚠️ Profile missing URL, skipping`);
@@ -1766,7 +1753,6 @@ async function recoverAutoPauseState() {
 
             if (pauseState.profileUrls) profileUrls = pauseState.profileUrls;
             if (pauseState.activeTabId) {
-                // FIXED: Validate tab before restoring
                 try {
                     const tab = await chrome.tabs.get(pauseState.activeTabId);
                     if (tab && tab.url && tab.url.includes('linkedin.com')) {
@@ -1801,7 +1787,6 @@ async function recoverAutoPauseState() {
     }
 }
 
-// Heartbeat to detect stuck auto-pause
 setInterval(async () => {
     try {
         if (isInAutoPause && !autoPauseTimeout) {
@@ -1831,19 +1816,17 @@ setInterval(async () => {
     }
 }, 10000);
 
-// FIXED: Cleanup on tab removal to prevent memory leaks
 chrome.tabs.onRemoved.addListener((tabId) => {
     if (tabId === activeTabId) {
         console.log(`Active scraping tab ${tabId} was closed`);
-        
-        // Don't auto-stop if in auto-pause (can resume later)
+
         if (!isInAutoPause && isScrapingActive) {
             console.log("Stopping scraping due to tab closure");
             isScrapingActive = false;
             isPaused = true;
             scrapingState = "paused";
             cleanupAllOperations();
-            
+
             chrome.runtime.sendMessage({
                 action: "scrapingStopped",
                 completed: currentProfileIndex,
@@ -1851,26 +1834,23 @@ chrome.tabs.onRemoved.addListener((tabId) => {
                 recordsSinceLastPush: scrapingResults.length - lastPushIndex,
                 reason: "tab_closed"
             }).catch(() => { });
-            
+
             persistState();
         }
-        
+
         activeTabId = null;
     }
-    
-    // Clean up injection tracking
+
     injectedTabs.delete(tabId);
     lastInjectionTime.delete(tabId);
 });
 
-// FIXED: Cleanup on extension update/reload
 chrome.runtime.onSuspend.addListener(() => {
     console.log("Extension suspending, persisting state...");
     cleanupAllOperations();
     persistState();
 });
 
-// Initialize on startup
 chrome.runtime.onStartup.addListener(async () => {
     console.log("Extension starting up...");
     await restoreState();
@@ -1885,7 +1865,6 @@ chrome.runtime.onInstalled.addListener(async () => {
     await recoverAutoPauseState();
 });
 
-// Initialize immediately
 (async () => {
     console.log("Background script initializing...");
     await restoreState();

@@ -1,9 +1,8 @@
 let pageReadySent = false;
 let isProcessingScrape = false;
 let scrapeStartTime = null;
-const MAX_SCRAPE_TIME = 180000; // 3 minutes timeout
+const MAX_SCRAPE_TIME = 180000; 
 
-// Improved message handler with better error handling
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     console.log(`📨 Content script received: ${request.action}`);
     
@@ -13,7 +12,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
     
     if (request.action === "scrapeProfile") {
-        // Check if already processing
         if (isProcessingScrape) {
             const elapsed = Date.now() - (scrapeStartTime || 0);
             
@@ -30,37 +28,30 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         
         isProcessingScrape = true;
         scrapeStartTime = Date.now();
-        
-        // ✅ FIXED: Handle scraping and send response via callback
+        sendResponse({ status: "acknowledged" });
         handleScrapeProfile()
             .then(result => {
                 isProcessingScrape = false;
                 scrapeStartTime = null;
-                
-                // Send profile data via runtime.sendMessage (existing pattern)
-                // The sendResponse is NOT used for profile data
                 console.log("✅ Scrape completed");
-                sendResponse({ status: "acknowledged" }); // Simple ack
             })
             .catch(error => {
                 console.error("❌ Scrape failed:", error);
                 isProcessingScrape = false;
                 scrapeStartTime = null;
-                sendResponse({ status: "error", message: error.message });
             });
         
-        return true; // Keep channel open for async
+        return true; 
     }
     
     return false;
 });
 
-function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
+function waitForLinkedInProfile(maxWait = 5000) { 
     return new Promise((resolve) => {
         const start = Date.now();
         const checkInterval = 150;
 
-        // Check immediately first
         if (document.querySelector(".pv-top-card") ||
             document.querySelector("h1") ||
             document.querySelector(".text-heading-xlarge")) {
@@ -85,19 +76,15 @@ function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
     });
 }
 
-// Improved pageReady with deduplication
 (async () => {
-    // CRITICAL: Wait for DOM to be fully ready
     if (document.readyState === 'loading') {
         await new Promise(resolve => {
             document.addEventListener('DOMContentLoaded', resolve, { once: true });
         });
     }
     
-    // Additional wait for LinkedIn SPA
     await new Promise(resolve => setTimeout(resolve, 2000));
     
-    // Use session storage to prevent duplicates across injections
     const sessionKey = 'linkedin_scraper_page_ready_sent';
     const currentUrl = window.location.href;
     
@@ -105,7 +92,6 @@ function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
         const lastSent = sessionStorage.getItem(sessionKey);
         const lastSentTime = sessionStorage.getItem(sessionKey + '_time');
         
-        // Only skip if sent for same URL within last 5 seconds
         if (lastSent === currentUrl && lastSentTime) {
             const elapsed = Date.now() - parseInt(lastSentTime);
             if (elapsed < 5000) {
@@ -114,7 +100,6 @@ function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
             }
         }
     } catch (e) {
-        // SessionStorage might fail, fall back to variable check
         if (pageReadySent) {
             console.log("📌 pageReady already sent (fallback check), skipping");
             return;
@@ -140,14 +125,12 @@ function waitForLinkedInProfile(maxWait = 5000) { // Increased from 4000
             sessionStorage.setItem(sessionKey, currentUrl);
             sessionStorage.setItem(sessionKey + '_time', Date.now().toString());
         } catch (e) {
-            // Ignore sessionStorage errors
         }
         
         console.log("✅ pageReady sent successfully");
     } catch (error) {
         console.error("❌ Failed to send pageReady message:", error);
         
-        // Single retry after 1 second
         setTimeout(async () => {
             try {
                 await chrome.runtime.sendMessage({
@@ -229,12 +212,10 @@ async function simulateHumanClicks() {
 
                         selection.removeAllRanges();
                     } catch (e) {
-                        // Ignore selection errors
                     }
                 }
             }
         } catch (error) {
-            // Ignore interaction errors
         }
 
         await new Promise(resolve => setTimeout(resolve, Math.random() * 1200 + 800));
@@ -853,7 +834,6 @@ async function extractInterests() {
                 const tabText = tabButton.textContent.trim().toLowerCase();
                 
                 if (tabText.includes('voice')) {
-                    // Skip Top Voices
                 } else if (tabText.includes('compan')) {
                     extractTabData(panel, 'companies');
                 } else if (tabText.includes('group')) {
@@ -1121,7 +1101,6 @@ async function handleScrapeProfile() {
             orderedProfile[col] = profile[col] || "";
         }
 
-        // Send to background
         chrome.runtime.sendMessage({
             action: "profileScraped",
             profile: orderedProfile,
@@ -1136,7 +1115,6 @@ async function handleScrapeProfile() {
     } catch (error) {
         console.error("❌ Scrape error:", error);
         
-        // Send error to background
         chrome.runtime.sendMessage({
             action: "profileScraped",
             profile: {
