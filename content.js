@@ -307,72 +307,69 @@ function safeText(element) {
 
 async function extractAboutSection() {
     let aboutText = "";
+    let usedSelector = "";
 
     try {
         await dataExtractionPause('about');
 
-        const hiddenElem = document.querySelector(
+        // 🟢 Click "See more" first
+        const showMoreSelectors = [
+            "a.lt-line-clamp__more",
+            "a[aria-label*='see more']",
+            ".lt-line-clamp__more"
+        ];
+
+        for (const selector of showMoreSelectors) {
+            const btn = document.querySelector(selector);
+            if (btn && btn.offsetParent !== null) {
+                btn.click();
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                break;
+            }
+        }
+
+        // 🟢 Extract after expansion
+        const selectorsToTry = [
+            ".QIrumSVnhIphMDxwDuaVwyqblgxdHGPfI span[aria-hidden='true']",
+            "div.full-width.t-14.t-normal.t-black span[aria-hidden='true']",
+            ".pv-about__summary-text .lt-line-clamp__raw-line",
+            ".pv-about__summary-text",
+            "div[class*='full-width t-14 t-normal t-black'] span[aria-hidden='true']",
+            "div[class*='full-width'] span[aria-hidden='true']",
+            ".lt-line-clamp__raw-line",
+            ".lt-line-clamp__line",
             ".inline-show-more-text--is-collapsed span.visually-hidden"
-        );
-        if (hiddenElem) {
-            aboutText = safeText(hiddenElem);
+        ];
+
+        function safeText(el) {
+            return el ? el.innerText.trim() : "";
         }
 
+        for (const selector of selectorsToTry) {
+            const elem = document.querySelector(selector);
+            const text = safeText(elem);
+            if (text && text.length > 20) {
+                aboutText = text;
+                usedSelector = selector;
+                console.log("✅ Selector used to extract About:", usedSelector);
+                break;
+            }
+        }
+
+        // Fallback: combine raw lines if still empty
         if (!aboutText) {
-            const showMoreSelectors = [
-                ".pv-about-section a.lt-line-clamp__more",
-                "a.lt-line-clamp__more",
-                "a[aria-label*='see more']",
-                ".lt-line-clamp__more"
-            ];
-
-            for (const selector of showMoreSelectors) {
-                try {
-                    const btn = document.querySelector(selector);
-                    if (btn && btn.offsetParent !== null) {
-                        btn.click();
-                        await new Promise(resolve => setTimeout(resolve, 800));
-                        break;
-                    }
-                } catch (e) {
-                    continue;
-                }
-            }
-
-            const textSelectors = [
-                ".pv-about__summary-text .lt-line-clamp__raw-line",
-                "div.full-width.t-14.t-normal.t-black span[aria-hidden='true']",
-                ".pv-about__summary-text",
-                "div[class*='full-width t-14 t-normal t-black'] span[aria-hidden='true']",
-                "div[class*='full-width'] span[aria-hidden='true']"
-            ];
-
-            for (const selector of textSelectors) {
-                try {
-                    const elem = document.querySelector(selector);
-                    const text = safeText(elem);
-                    if (text && text.length > 20) {
-                        aboutText = text;
-                        break;
-                    }
-                } catch (e) {
-                    continue;
-                }
-            }
-
-            if (!aboutText) {
-                const lines = document.querySelectorAll(
-                    ".lt-line-clamp__raw-line, .lt-line-clamp__line"
-                );
-                if (lines.length > 0) {
-                    aboutText = Array.from(lines)
-                        .map(l => safeText(l))
-                        .filter(text => text)
-                        .join("\n")
-                        .trim();
-                }
+            const lines = document.querySelectorAll(".lt-line-clamp__raw-line, .lt-line-clamp__line");
+            if (lines.length > 0) {
+                aboutText = Array.from(lines)
+                    .map(l => safeText(l))
+                    .filter(Boolean)
+                    .join("\n")
+                    .trim();
+                usedSelector = "Combined raw lines fallback";
+                console.log("✅ Selector used to extract About:", usedSelector);
             }
         }
+
     } catch (error) {
         console.error('❌ Error extracting about:', error);
     }
@@ -381,12 +378,13 @@ async function extractAboutSection() {
         aboutText = aboutText
             .split("\n\n")
             .map(para => para.trim())
-            .filter(para => para)
+            .filter(Boolean)
             .join("\n\n");
     }
 
     return aboutText;
 }
+
 
 async function extractExperience() {
     const experienceData = {
@@ -975,6 +973,13 @@ async function extractLinkedInProfile() {
         data["Followers"] = followersConnections.followers;
         data["Connections"] = followersConnections.connections;
 
+        console.log('📝 Extracting About...');
+        await new Promise(resolve => setTimeout(resolve, randomViewDuration('about')));
+        data["About"] = await extractAboutSection();
+        if (data["About"]) {
+            console.log(`✅ About extracted`);
+        }
+        
         console.log('📝 Extracting Experience...');
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('experience')));
         const experienceData = await extractExperience();
@@ -1001,12 +1006,7 @@ async function extractLinkedInProfile() {
         await new Promise(resolve => setTimeout(resolve, randomViewDuration('default')));
         data["Interests"] = await extractInterests();
 
-        console.log('📝 Extracting About...');
-        await new Promise(resolve => setTimeout(resolve, randomViewDuration('about')));
-        data["About"] = await extractAboutSection();
-        if (data["About"]) {
-            console.log(`✅ About extracted`);
-        }
+        
 
     } catch (error) {
         console.error('❌ Critical error in extraction:', error);
@@ -1101,43 +1101,160 @@ async function handleScrapeProfile() {
             orderedProfile[col] = profile[col] || "";
         }
 
-        chrome.runtime.sendMessage({
-            action: "profileScraped",
-            profile: orderedProfile,
-            url: window.location.href
-        }).catch(err => {
-            console.error("❌ Failed to send profile:", err);
-        });
+        // ============================================
+        // CRITICAL: Verify background script is alive
+        // ============================================
+        console.log(`🔍 Verifying background script connection...`);
+        
+        let backgroundAlive = false;
+        let verifyAttempts = 0;
+        const maxVerifyAttempts = 5;
+        
+        while (!backgroundAlive && verifyAttempts < maxVerifyAttempts) {
+            try {
+                const statusResponse = await Promise.race([
+                    chrome.runtime.sendMessage({ action: "getScrapeStatus" }),
+                    new Promise((_, reject) => 
+                        setTimeout(() => reject(new Error('Status check timeout')), 3000)
+                    )
+                ]);
+                
+                if (statusResponse && statusResponse.status) {
+                    backgroundAlive = true;
+                    console.log(`✅ Background script is alive (state: ${statusResponse.status})`);
+                } else {
+                    throw new Error('Invalid status response');
+                }
+            } catch (error) {
+                verifyAttempts++;
+                console.warn(`⚠️ Background verification attempt ${verifyAttempts}/${maxVerifyAttempts} failed:`, error);
+                
+                if (verifyAttempts < maxVerifyAttempts) {
+                    const backoffDelay = Math.min(1000 * Math.pow(2, verifyAttempts), 5000);
+                    console.log(`⏳ Waiting ${backoffDelay}ms before retry...`);
+                    await new Promise(resolve => setTimeout(resolve, backoffDelay));
+                }
+            }
+        }
+        
+        if (!backgroundAlive) {
+            console.error(`❌ Background script not responding after ${maxVerifyAttempts} attempts`);
+            console.error(`❌ Cannot deliver profile data. This profile will be lost.`);
+            return { status: "error", message: "Background script unresponsive" };
+        }
 
-        console.log(`✅ Profile extraction completed`);
-        return { status: "success" };
+        // ============================================
+        // NOW send the actual profile data
+        // ============================================
+        console.log(`📤 Sending profile data to background...`);
+        
+        let messageSent = false;
+        let sendAttempts = 0;
+        const maxSendAttempts = 5;
+
+        while (!messageSent && sendAttempts < maxSendAttempts) {
+            try {
+                console.log(`📤 Send attempt ${sendAttempts + 1}/${maxSendAttempts}...`);
+                
+                const response = await Promise.race([
+                    chrome.runtime.sendMessage({
+                        action: "profileScraped",
+                        profile: orderedProfile,
+                        url: window.location.href
+                    }),
+                    new Promise((_, reject) => 
+                        setTimeout(() => reject(new Error('Send timeout')), 5000)
+                    )
+                ]);
+
+                console.log(`📥 Background response:`, response);
+
+                if (response && (response.status === "received" || response.status === "ignored")) {
+                    messageSent = true;
+                    console.log(`✅ Profile successfully delivered to background (${response.status})`);
+                } else {
+                    console.warn(`⚠️ Unexpected response:`, response);
+                    sendAttempts++;
+                    if (sendAttempts < maxSendAttempts) {
+                        await new Promise(resolve => setTimeout(resolve, 1000 * sendAttempts));
+                    }
+                }
+            } catch (error) {
+                sendAttempts++;
+                console.error(`❌ Send attempt ${sendAttempts} failed:`, error);
+                
+                if (sendAttempts < maxSendAttempts) {
+                    const backoffDelay = Math.min(1000 * Math.pow(2, sendAttempts), 5000);
+                    console.log(`⏳ Retrying in ${backoffDelay}ms...`);
+                    await new Promise(resolve => setTimeout(resolve, backoffDelay));
+                } else {
+                    console.error(`❌ All send attempts exhausted`);
+                    
+                    // Last resort: try to signal error
+                    try {
+                        await chrome.runtime.sendMessage({
+                            action: "scrapeError",
+                            error: "Failed to deliver profile data after multiple retries"
+                        });
+                    } catch (finalError) {
+                        console.error(`❌ Could not even send error signal:`, finalError);
+                    }
+                }
+            }
+        }
+
+        if (!messageSent) {
+            console.error(`❌ CRITICAL: Profile data could not be delivered!`);
+            return { status: "error", message: "Failed to deliver profile data" };
+        }
+
+        console.log(`✅ Profile extraction and delivery completed successfully`);
+        return { status: "success", messageSent: true };
 
     } catch (error) {
         console.error("❌ Scrape error:", error);
         
-        chrome.runtime.sendMessage({
-            action: "profileScraped",
-            profile: {
-                "Name": `ERROR: ${error.message}`,
-                "Designation": "",
-                "Current Position": "",
-                "Location": "",
-                "City": "",
-                "State": "",
-                "Country": "",
-                "Followers": "",
-                "Connections": "",
-                "Experience": "",
-                "Education": "",
-                "Skills": "",
-                "Interests": "",
-                "About": "",
-                "Profile Url": window.location.href
-            },
-            url: window.location.href
-        }).catch(err => {
-            console.error("❌ Failed to send error:", err);
-        });
+        // Try to send error profile
+        let errorSent = false;
+        let errorRetries = 0;
+        
+        while (!errorSent && errorRetries < 3) {
+            try {
+                await Promise.race([
+                    chrome.runtime.sendMessage({
+                        action: "profileScraped",
+                        profile: {
+                            "Name": `ERROR: ${error.message}`,
+                            "Designation": "",
+                            "Current Position": "",
+                            "Location": "",
+                            "City": "",
+                            "State": "",
+                            "Country": "",
+                            "Followers": "",
+                            "Connections": "",
+                            "Experience": "",
+                            "Education": "",
+                            "Skills": "",
+                            "Interests": "",
+                            "About": "",
+                            "Profile Url": window.location.href
+                        },
+                        url: window.location.href
+                    }),
+                    new Promise((_, reject) => 
+                        setTimeout(() => reject(new Error('Error send timeout')), 3000)
+                    )
+                ]);
+                errorSent = true;
+            } catch (err) {
+                errorRetries++;
+                console.error(`❌ Failed to send error (attempt ${errorRetries}):`, err);
+                if (errorRetries < 3) {
+                    await new Promise(resolve => setTimeout(resolve, 1000 * errorRetries));
+                }
+            }
+        }
 
         return { status: "error", message: error.message };
     }

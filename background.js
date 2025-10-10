@@ -44,12 +44,45 @@ let lastScrapeDate = new Date().toDateString();
 let operationLock = false;
 
 // Content script injection tracking (NEW: Prevent duplicate injections)
+let isInitiatingProfileScraping = false;
 let injectedTabs = new Set();
 let lastInjectionTime = new Map();
 
 // NEW: Safety timeout tracking
 let currentSafetyTimeout = null;
 let waitingForProfileResult = false;
+
+let keepAliveInterval = null;
+
+function startKeepAlive() {
+    // Keep the service worker alive during active scraping
+    if (keepAliveInterval) {
+        clearInterval(keepAliveInterval);
+    }
+
+    console.log("🔥 Starting keep-alive mechanism");
+
+    // Ping ourselves every 20 seconds to prevent service worker from sleeping
+    keepAliveInterval = setInterval(() => {
+        if (isScrapingActive && !isPaused) {
+            console.log("💓 Keep-alive ping (scraping active)");
+            chrome.runtime.getPlatformInfo().then(() => {
+                // This ensures the service worker stays awake
+            }).catch(() => { });
+        } else if (!isScrapingActive && !isPaused) {
+            console.log("⏹️ Scraping not active, stopping keep-alive");
+            stopKeepAlive();
+        }
+    }, 20000); // Every 20 seconds
+}
+
+function stopKeepAlive() {
+    if (keepAliveInterval) {
+        console.log("🛑 Stopping keep-alive mechanism");
+        clearInterval(keepAliveInterval);
+        keepAliveInterval = null;
+    }
+}
 
 function getRandomInterval(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -170,6 +203,14 @@ async function restoreState() {
 
                 console.log(`State restored: ${scrapingState}, ${currentProfileIndex}/${totalProfiles}, ${scrapingResults.length} results`);
 
+                // NEW: Restart keep-alive if scraping was active
+                if (state.isScrapingActive && scrapingState === "scraping") {
+                    console.log("🔥 Restarting keep-alive for restored scraping session");
+                    isScrapingActive = true;
+                    isPaused = false;
+                    startKeepAlive();
+                }
+
                 if (state.isInAutoPause) {
                     await recoverAutoPauseState();
                 }
@@ -209,7 +250,7 @@ async function authenticate() {
 
 function isTokenValid(token, expiryTime) {
     if (!token || !expiryTime) return false;
-    return Date.now() < (expiryTime - 300000); 
+    return Date.now() < (expiryTime - 300000);
 }
 
 async function getAccessToken() {
@@ -309,6 +350,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         scrapingState = "paused";
                         cleanupAllOperations();
 
+                        // NEW: Stop keep-alive when paused
+                        stopKeepAlive();
+
                         chrome.runtime.sendMessage({
                             action: "scrapingStopped",
                             completed: currentProfileIndex,
@@ -384,6 +428,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         isScrapingActive = true;
                         scrapingState = "scraping";
 
+                        // NEW: Restart keep-alive when resuming
+                        startKeepAlive();
+
                         if (isInAutoPause && autoPauseTimeout) {
                             clearTimeout(autoPauseTimeout);
                             autoPauseTimeout = null;
@@ -456,6 +503,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         isPaused = false;
                         isScrapingActive = true;
                         scrapingState = "scraping";
+
+                        // NEW: Start keep-alive when scraping starts
+                        startKeepAlive();
 
                         await persistState();
 
@@ -703,7 +753,7 @@ function scrapeNextProfile() {
         return;
     }
 
-    currentRetryCount = 0; 
+    currentRetryCount = 0;
     attemptProfileScraping();
 }
 
@@ -784,6 +834,7 @@ function setupEnhancedPageLoadDetection() {
             if (pageLoadTimeout) {
                 clearTimeout(pageLoadTimeout);
                 pageLoadTimeout = null;
+                console.log("✅ Timeout cancelled, page loaded naturally");
             }
 
             console.log("✅ Page complete, initiating profile scraping");
@@ -841,14 +892,23 @@ async function injectContentScriptIfNeeded(tabId) {
 async function initiateProfileScraping() {
     if (isPaused) return;
 
-    cleanupPageLoadListeners();
+    if (isInitiatingProfileScraping) {
+        console.warn("⚠️ Already initiating, ignoring duplicate call");
+        return;
+    }
 
-    const initialWait = 8000 + Math.floor(Math.random() * 4000); 
+    if (currentSafetyTimeout) {
+        clearTimeout(currentSafetyTimeout);
+        console.warn("⚠️ Cleared stale safety timeout");
+    }
+
+    isInitiatingProfileScraping = true;
+
+
+    const initialWait = 8000 + Math.floor(Math.random() * 4000);
     await new Promise(resolve => setTimeout(resolve, initialWait));
-
-    if (isPaused) return;
-
     try {
+        cleanupPageLoadListeners();
         if (!activeTabId) throw new Error("No active tab ID");
 
         const tab = await chrome.tabs.get(activeTabId);
@@ -953,6 +1013,8 @@ async function initiateProfileScraping() {
                 handlePageLoadError("Max retries reached");
             }
         }
+    } finally {
+        isInitiatingProfileScraping = false;
     }
 }
 
@@ -971,7 +1033,7 @@ function handlePageLoadError(errorReason) {
 
     if (errorReason.includes("404")) {
         currentProfileIndex++;
-        currentRetryCount = 0; 
+        currentRetryCount = 0;
 
         if (currentSafetyTimeout) {
             clearTimeout(currentSafetyTimeout);
@@ -1029,7 +1091,7 @@ function handlePageLoadError(errorReason) {
         "Profile Url": url
     };
 
-    currentRetryCount = 0; 
+    currentRetryCount = 0;
     cleanupPageLoadListeners();
     handleProfileResult(errorProfile, url);
 }
@@ -1083,7 +1145,7 @@ async function handleProfileResult(profile, url) {
 
     if (is404 || isLinkedIn404Page(url)) {
         currentProfileIndex++;
-        currentRetryCount = 0; 
+        currentRetryCount = 0;
 
         chrome.runtime.sendMessage({
             action: "scrapingProgress",
@@ -1118,13 +1180,13 @@ async function handleProfileResult(profile, url) {
         !isInAutoPause) {
         console.log(`Auto-pause after ${recordsScrapedSinceLastAutoPause} records`);
         recordsScrapedSinceLastAutoPause = 0;
-        currentRetryCount = 0; 
+        currentRetryCount = 0;
         triggerAutoPause();
         return;
     }
 
     currentProfileIndex++;
-    currentRetryCount = 0; 
+    currentRetryCount = 0;
 
     if (hasValidData) {
         dailyScrapeCount++;
@@ -1415,7 +1477,7 @@ async function finalizeScraping() {
     scrapingState = "completed";
 
     cleanupAllOperations();
-
+    stopKeepAlive();
     const remainingRecords = scrapingResults.length - lastPushIndex;
 
     if (remainingRecords > 0) {
@@ -1465,8 +1527,8 @@ function normalizeUrl(url) {
     if (!url) return "";
 
     let normalized = url.toString().trim()
-        .replace(/\/$/, "")  
-        .toLowerCase();     
+        .replace(/\/$/, "")
+        .toLowerCase();
 
     normalized = normalized.replace(/^https?:\/\//, "");
 
